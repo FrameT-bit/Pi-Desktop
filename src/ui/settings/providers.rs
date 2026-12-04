@@ -1,6 +1,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::collections::HashMap;
 
 use gtk::prelude::*;
 
@@ -20,9 +21,9 @@ struct Ui {
     key: gtk::Entry,
     hint: gtk::Label,
     connect: gtk::Button,
-    models_block: gtk::Box,
-    models_title: gtk::Label,
-    models_list: gtk::Box,
+    model_panels: RefCell<HashMap<String, gtk::Box>>,
+    model_expanders: RefCell<HashMap<String, gtk::Expander>>,
+    hidden_models: gtk::Entry,
     custom_block: gtk::Box,
     custom_name: gtk::Entry,
     custom_url: gtk::Entry,
@@ -31,13 +32,30 @@ struct Ui {
     custom_models: gtk::TextView,
     custom_status: gtk::Label,
     custom_default: gtk::Entry,
-    models_provider: RefCell<String>,
     connecting: Cell<bool>,
     discover: gtk::Button,
     discovering: Cell<bool>,
 }
 
 const CUSTOM_LABEL: &str = "Custom Endpoint...";
+const VISIBLE_MODEL_ROWS: usize = 5;
+
+fn size_model_viewport(panel: &gtk::Box) {
+    let Some(scroll) = panel.ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>() else { return; };
+    // Include the summary, then five complete rows; never let an outer scroll
+    // squeeze the inner list down to a sliver.
+    let mut height = 0;
+    let mut child = panel.first_child();
+    for _ in 0..=VISIBLE_MODEL_ROWS {
+        let Some(row) = child else { break; };
+        height += row.measure(gtk::Orientation::Vertical, -1).1;
+        child = row.next_sibling();
+    }
+    scroll.set_min_content_height(0);
+    scroll.set_max_content_height(height);
+    scroll.set_min_content_height(height);
+}
 
 struct ConnectOutcome {
     check: Result<(), String>,
@@ -139,6 +157,8 @@ impl Ui {
         while let Some(child) = self.connected.first_child() {
             self.connected.remove(&child);
         }
+        self.model_panels.borrow_mut().clear();
+        self.model_expanders.borrow_mut().clear();
 
         let store = providers::Providers::load(&agent);
         let mut names: Vec<String> = auth.providers();
@@ -148,7 +168,6 @@ impl Ui {
             }
         }
         if names.is_empty() {
-            self.models_block.set_visible(false);
             let empty = gtk::Label::new(Some(
                 "no connected provider — choose one below and paste the key",
             ));
@@ -192,8 +211,6 @@ impl Ui {
             info.append(&title);
             info.append(&detail);
 
-            let models_button = gtk::Button::with_label("models");
-            models_button.add_css_class("settings-mini");
             let remove_button = gtk::Button::with_label("remove");
             remove_button.add_css_class("settings-mini");
             remove_button.add_css_class("danger");
@@ -206,14 +223,28 @@ impl Ui {
 
             line.append(&dot);
             line.append(&info);
-            line.append(&models_button);
             line.append(&remove_button);
-            self.connected.append(&line);
+            let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let scroll = gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vscrollbar_policy(gtk::PolicyType::Automatic)
+                .propagate_natural_height(true)
+                .child(&panel)
+                .build();
+            let expander = gtk::Expander::new(None);
+            expander.set_label_widget(Some(&line));
+            expander.set_child(Some(&scroll));
+            expander.set_hexpand(true);
+            self.connected.append(&expander);
+            self.model_panels.borrow_mut().insert(name.clone(), panel);
+            self.model_expanders.borrow_mut().insert(name.clone(), expander.clone());
 
             {
                 let ui = self.clone();
                 let name_c = name.clone();
-                models_button.connect_clicked(move |_| ui.show_models(&name_c));
+                expander.connect_expanded_notify(move |expander| {
+                    if expander.is_expanded() { ui.show_models(&name_c); }
+                });
             }
             {
                 let ui = self.clone();
@@ -252,7 +283,6 @@ impl Ui {
                             match result {
                                 Ok(()) => {
                                     ui_c.clear();
-                                    ui_c.models_block.set_visible(false);
                                     ui_c.refresh();
                                 }
                                 Err(err) => ui_c.error(&format!("failed to save: {err}")),
@@ -265,23 +295,22 @@ impl Ui {
     }
 
     fn show_models(self: &Rc<Self>, provider: &str) {
-        *self.models_provider.borrow_mut() = provider.to_string();
-        let label = providers::known(provider)
-            .map(|known| known.label)
-            .unwrap_or(provider);
-        self.models_title
-            .set_text(&format!("MODELS FOR {label}"));
-        self.models_block.set_visible(true);
-        while let Some(child) = self.models_list.first_child() {
-            self.models_list.remove(&child);
+        let expander = self.model_expanders.borrow().get(provider).cloned();
+        if let Some(expander) = expander.filter(|expander| !expander.is_expanded()) {
+            expander.set_expanded(true);
+            return;
+        }
+        let Some(panel) = self.model_panels.borrow().get(provider).cloned() else { return };
+        while let Some(child) = panel.first_child() {
+            panel.remove(&child);
         }
         let loading = gtk::Label::new(Some("Reading models..."));
         loading.add_css_class("settings-empty");
         loading.set_xalign(0.0);
-        self.models_list.append(&loading);
+        panel.append(&loading);
+        size_model_viewport(&panel);
 
         let agent = config::pi_agent_dir();
-        let (default_provider, default_model) = providers::default_model(&agent);
         let custom = providers::Providers::load(&agent).provider(provider);
 
         let ui = self.clone();
@@ -298,7 +327,7 @@ impl Ui {
                     images: false,
                 })
                 .collect();
-            ui.render_models(models, default_provider, default_model);
+            ui.render_models(&panel, models);
             return;
         }
 
@@ -313,7 +342,7 @@ impl Ui {
                 return;
             };
             match result {
-                Ok(models) => ui.render_models(models, default_provider, default_model),
+                Ok(models) => ui.render_models(&panel, models),
                 Err(err) => ui.error(&err),
             }
         });
@@ -321,30 +350,30 @@ impl Ui {
 
     fn render_models(
         self: &Rc<Self>,
+        panel: &gtk::Box,
         models: Vec<CliModel>,
-        default_provider: Option<String>,
-        default_model: Option<String>,
     ) {
-        while let Some(child) = self.models_list.first_child() {
-            self.models_list.remove(&child);
+        while let Some(child) = panel.first_child() {
+            panel.remove(&child);
         }
         if models.is_empty() {
             let empty = gtk::Label::new(Some("the provider returned no models"));
             empty.add_css_class("settings-empty");
             empty.set_xalign(0.0);
-            self.models_list.append(&empty);
+            panel.append(&empty);
+            size_model_viewport(panel);
             return;
         }
 
-        let provider = self.models_provider.borrow().clone();
-        let count = gtk::Label::new(Some(&format!("{} model(s)", models.len())));
+        let count = gtk::Label::new(Some(&format!("{} models · checked models appear in the selector", models.len())));
         count.add_css_class("settings-empty");
         count.set_xalign(0.0);
-        self.models_list.append(&count);
+        panel.append(&count);
 
         for model in models {
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             line.add_css_class("settings-item");
+            line.add_css_class("provider-model-row");
 
             let info = gtk::Box::new(gtk::Orientation::Vertical, 1);
             info.set_hexpand(true);
@@ -366,39 +395,24 @@ impl Ui {
             info.append(&title);
             info.append(&detail);
 
-            let is_default = default_provider.as_deref() == Some(provider.as_str())
-                && default_model.as_deref() == Some(model.id.as_str());
-            let use_button = gtk::Button::with_label(if is_default { "default" } else { "use" });
-            use_button.add_css_class("settings-mini");
-            if is_default {
-                use_button.set_sensitive(false);
-                use_button.set_tooltip_text(Some("already the default for new sessions"));
-            } else {
-                use_button.set_tooltip_text(Some("default for new sessions"));
-            }
-
+            let key = format!("{}/{}", model.provider, model.id);
+            let visible = gtk::CheckButton::new();
+            visible.set_tooltip_text(Some(&format!("Show {key} in the model selector")));
+            visible.set_active(!self.hidden_models.text().split(',').any(|item| item == key));
+            let hidden = self.hidden_models.clone();
+            visible.connect_toggled(move |button| {
+                let mut keys: Vec<String> = hidden.text().split(',')
+                    .filter(|item| !item.is_empty() && *item != key).map(str::to_string).collect();
+                if !button.is_active() { keys.push(key.clone()); }
+                keys.sort();
+                keys.dedup();
+                hidden.set_text(&keys.join(","));
+            });
+            line.append(&visible);
             line.append(&info);
-            line.append(&use_button);
-            self.models_list.append(&line);
-
-            if !is_default {
-                let ui = self.clone();
-                let provider_c = provider.clone();
-                let model_c = model.id.clone();
-                use_button.connect_clicked(move |_| {
-                    let agent = config::pi_agent_dir();
-                    match providers::set_default_model(&agent, &provider_c, &model_c) {
-                        Ok(()) => {
-                            ui.note(&format!(
-                                "default: {provider_c}/{model_c} (new sessions)"
-                            ));
-                            ui.show_models(&provider_c);
-                        }
-                        Err(err) => ui.error(&format!("failed to save settings.json: {err}")),
-                    }
-                });
-            }
+            panel.append(&line);
         }
+        size_model_viewport(panel);
     }
 
     fn connect_provider(self: &Rc<Self>) {
@@ -616,8 +630,7 @@ impl Ui {
     }
 }
 
-pub fn page() -> gtk::Box {
-    let config = Config::load();
+pub fn page(config: &Config, form: &mut super::Form) -> gtk::Box {
     let bin = config.bin.clone();
     let window = settings_window().unwrap_or_else(gtk::Window::new);
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -664,30 +677,8 @@ pub fn page() -> gtk::Box {
     actions.append(&connect);
     connect_block.append(&actions);
 
-    let models_block = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    models_block.set_visible(false);
-    let models_title = gtk::Label::new(None);
-    models_title.add_css_class("settings-block-label");
-    models_title.set_xalign(0.0);
-    let models_note = gtk::Label::new(Some(
-        "the default applies to new sessions; provider changes take effect after this window closes",
-    ));
-    models_note.add_css_class("settings-item-desc");
-    models_note.set_xalign(0.0);
-    models_note.set_wrap(true);
-    let models_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let models_scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vscrollbar_policy(gtk::PolicyType::Automatic)
-        .max_content_height(300)
-        .propagate_natural_height(true)
-        .child(&models_list)
-        .build();
-    models_scroll.add_css_class("settings-view");
-    models_block.append(&models_title);
-    models_block.append(&models_note);
-    models_block.append(&models_scroll);
-    page.append(&models_block);
+    let hidden_models = text_entry(&config.hidden_models, 0);
+    super::pages::push_text(form, "hidden_models", hidden_models.clone());
 
     let custom_block = gtk::Box::new(gtk::Orientation::Vertical, 0);
     custom_block.set_visible(false);
@@ -748,9 +739,9 @@ pub fn page() -> gtk::Box {
         key,
         hint,
         connect,
-        models_block,
-        models_title,
-        models_list,
+        model_panels: RefCell::new(HashMap::new()),
+        model_expanders: RefCell::new(HashMap::new()),
+        hidden_models,
         custom_block,
         custom_name,
         custom_url,
@@ -759,7 +750,6 @@ pub fn page() -> gtk::Box {
         custom_models,
         custom_status,
         custom_default,
-        models_provider: RefCell::new(String::new()),
         connecting: Cell::new(false),
         discover,
         discovering: Cell::new(false),
@@ -807,7 +797,9 @@ pub fn page() -> gtk::Box {
     ui.refresh_hint();
     ui.refresh();
     if let Ok(provider) = std::env::var("PI_DESKTOP_SETTINGS_MODELS") {
-        ui.show_models(provider.trim());
+        if let Some(expander) = ui.model_expanders.borrow().get(provider.trim()) {
+            expander.set_expanded(true);
+        }
     }
     page
 }

@@ -38,6 +38,7 @@ pub struct ChatView {
     empty_hint: gtk::Label,
     inner: RefCell<Inner>,
     stream_scheduled: Cell<bool>,
+    smooth_streaming: Cell<bool>,
     assistant_had_thinking: Cell<bool>,
     messages: RefCell<Vec<Value>>,
     history_start: Cell<usize>,
@@ -108,8 +109,13 @@ struct Inner {
 struct Stream {
     wrapper: gtk::Box,
     label: gtk::Label,
+    body: gtk::Box,
+    tail: gtk::Box,
     text: String,
     rendered: usize,
+    committed: usize,
+    updated: std::time::Instant,
+    pacer: crate::streaming::Pacer,
     finished: bool,
 }
 
@@ -335,6 +341,7 @@ impl ChatView {
             empty_hint: hint.clone(),
             inner: RefCell::new(Inner::default()),
             stream_scheduled: Cell::new(false),
+            smooth_streaming: Cell::new(false),
             assistant_had_thinking: Cell::new(false),
             messages: RefCell::new(Vec::new()),
             history_start: Cell::new(0),
@@ -786,6 +793,18 @@ impl ChatView {
     }
 
     fn wire_follow(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let previous_size = Cell::new((0, 0));
+        self.root.add_tick_callback(move |root, _| {
+            let Some(view) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let size = (root.width(), root.height());
+            if size != previous_size.replace(size) {
+                for row in view.thinking_rows.borrow().iter().filter(|row| row.expanded.get()) {
+                    size_thinking_viewport(&row.body, &row.content, true);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
         let follow = self.follow.clone();
         let guard = self.programmatic.clone();
         self.scroll.vadjustment().connect_value_changed(move |adj| {
@@ -963,6 +982,8 @@ impl ChatView {
     }
 
     pub fn turn_finish(&self, phase: &str, elapsed: &str, tokens: u64) {
+        self.seal_stream();
+        self.thinking_end("");
         if let Some(turn) = self.turn.borrow().as_ref() {
             turn.set(phase, elapsed, tokens, false);
         }
@@ -1057,8 +1078,14 @@ impl ChatView {
     }
 
     pub fn begin_assistant(&self) {
-        self.inner.borrow_mut().streams.clear();
+        self.seal_stream();
+        self.thinking_end("");
         self.assistant_had_thinking.set(false);
+    }
+
+    pub fn set_smooth_streaming(&self, enabled: bool) {
+        self.smooth_streaming.set(enabled && gtk::Settings::default()
+            .is_some_and(|settings| settings.is_gtk_enable_animations()));
     }
 
     fn new_stream(&self) -> Stream {
@@ -1079,6 +1106,11 @@ impl ChatView {
             wrapper.append(&stamp);
         }
         wrapper.append(&label);
+        label.set_visible(false);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let tail = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        body.append(&tail);
+        wrapper.append(&body);
 
         self.hide_empty();
         self.list.append(&wrapper);
@@ -1087,8 +1119,13 @@ impl ChatView {
         Stream {
             wrapper,
             label,
+            body,
+            tail,
             text: String::new(),
             rendered: 0,
+            committed: 0,
+            updated: std::time::Instant::now(),
+            pacer: crate::streaming::Pacer::default(),
             finished: false,
         }
     }
@@ -1103,21 +1140,45 @@ impl ChatView {
             return;
         };
         stream.text.push_str(delta);
+        stream.updated = std::time::Instant::now();
         drop(inner);
+        self.schedule_stream();
+    }
+
+    fn schedule_stream(self: &Rc<Self>) {
         if !self.stream_scheduled.replace(true) {
             let weak = Rc::downgrade(self);
-            glib::timeout_add_local_once(Duration::from_millis(80), move || {
+            let delay = if self.smooth_streaming.get() { crate::streaming::FRAME_MS } else { 80 };
+            glib::timeout_add_local_once(Duration::from_millis(delay), move || {
                 let Some(me) = weak.upgrade() else { return; };
                 me.stream_scheduled.set(false);
                 let mut changed = false;
+                let mut pending = false;
                 for stream in me.inner.borrow_mut().streams.values_mut() {
                     if !stream.finished && stream.rendered != stream.text.len() {
-                        stream.label.set_text(&format!("{}▍", stream.text));
-                        stream.rendered = stream.text.len();
+                        let end = stream.pacer.reveal_end(&stream.text, stream.rendered,
+                            stream.updated.elapsed(), me.smooth_streaming.get());
+                        pending |= end != stream.text.len();
+                        if end == stream.rendered { continue; }
+                        while let Some(child) = stream.tail.first_child() { stream.tail.remove(&child); }
+                        let stable = stream.committed + crate::streaming::stable_end(&stream.text[stream.committed..end]);
+                        if stable > stream.committed {
+                            stream.body.remove(&stream.tail);
+                            for widget in markdown::render(&stream.text[stream.committed..stable]) {
+                                stream.body.append(&widget);
+                            }
+                            stream.body.append(&stream.tail);
+                            stream.committed = stable;
+                        }
+                        for widget in markdown::render(&format!("{}▍", &stream.text[stream.committed..end])) {
+                            stream.tail.append(&widget);
+                        }
+                        stream.rendered = end;
                         changed = true;
                     }
                 }
                 if changed { me.maybe_follow(); }
+                if pending { me.schedule_stream(); }
             });
         }
     }
@@ -1129,6 +1190,7 @@ impl ChatView {
             if !content.is_empty() { stream.text = content.to_string(); }
             stream.label.set_visible(false);
             stream.label.set_text("");
+            stream.wrapper.remove(&stream.body);
             self.render_assistant_text(&stream.wrapper, &stream.text);
             stream.finished = true;
         }
@@ -1213,6 +1275,7 @@ impl ChatView {
                 if !stream.finished {
                     stream.label.set_visible(false);
                     stream.label.set_text("");
+                    stream.wrapper.remove(&stream.body);
                     self.render_assistant_text(&stream.wrapper, &stream.text);
                 }
             }
@@ -1234,6 +1297,7 @@ impl ChatView {
 
     fn remember_thinking(&self, row: &ThinkingRow) {
         row.set_chat_mode(self.chat_mode.get());
+        row.smooth.set(self.smooth_streaming.get());
         let mut rows = self.thinking_rows.borrow_mut();
         rows.push(row.clone());
         let excess = rows.len().saturating_sub(64);
@@ -1488,6 +1552,229 @@ impl ChatView {
         self.render_messages(&messages[start..]);
         self.scroll_to_bottom();
         self.settle_to_bottom();
+    }
+
+    pub async fn qa_thought_clicks(self: &Rc<Self>, window: &gtk::Window) -> Value {
+        fn input(args: &[&str]) -> String {
+            let output = std::process::Command::new("xdotool").args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        }
+        async fn click(widget: &impl IsA<gtk::Widget>, window: &gtk::Window, id: &str) {
+            let rect = widget.compute_bounds(window).unwrap();
+            let x = (rect.x() + rect.width() / 2.0).round().to_string();
+            let y = (rect.y() + rect.height().min(40.0) / 2.0).round().to_string();
+            input(&["mousemove", "--window", id, &x, &y]);
+            // Let GTK process crossing/tooltip dismissal before XTest presses.
+            glib::timeout_future(Duration::from_millis(80)).await;
+            input(&["click", "1"]);
+            glib::timeout_future(Duration::from_millis(550)).await;
+        }
+        let id = input(&["search", "--onlyvisible", "--name", "^Thought click proof$"])
+            .lines().last().unwrap().to_string();
+        input(&["windowfocus", &id]);
+        let mut cases = Vec::new();
+        for chat_mode in [false, true] {
+            for phase in ["running", "finished", "history"] {
+                for long in [false, true] {
+                    if cases.len() >= std::env::var("PI_DESKTOP_QA_CLICK_LIMIT").ok()
+                        .and_then(|value| value.parse::<usize>().ok()).unwrap_or(usize::MAX) { continue; }
+                    self.clear();
+                    self.set_chat_mode(chat_mode);
+                    self.set_smooth_streaming(phase == "running");
+                    let text = format!("**Checking click toggles**\n\n{}",
+                        "A reasoning line with selectable text.\n".repeat(if long { 100 } else { 1 }));
+                    if phase == "history" {
+                        self.load_messages(&[json!({"role":"assistant","content":[{"type":"thinking","thinking":text}]})]);
+                    } else {
+                        self.thinking_start("high");
+                        self.thinking_delta(&text);
+                        if phase == "finished" { self.thinking_end(&text); }
+                    }
+                    glib::timeout_future(Duration::from_millis(550)).await;
+                    let row = self.thinking_rows.borrow().last().unwrap().clone();
+                    let header = row.root.first_child().unwrap();
+                    let before = if row.body.is_visible() { row.body.height() } else { 0 };
+                    click(&header, window, &id).await;
+                    let opened = row.expanded.get() && row.body.is_visible();
+                    let opened_height = row.body.height();
+                    let proof = phase == "running" && !chat_mode && long;
+                    if proof {
+                        if let Ok(path) = std::env::var("PI_DESKTOP_SNAPSHOT") {
+                            assert!(crate::snapshot(window, &format!("{path}.expanded.png")));
+                        }
+                    }
+                    click(&header, window, &id).await;
+                    let closed = !row.expanded.get() && (!chat_mode || !row.body.is_visible());
+                    let closed_height = if row.body.is_visible() { row.body.height() } else { 0 };
+                    if proof {
+                        if let Ok(path) = std::env::var("PI_DESKTOP_SNAPSHOT") {
+                            assert!(crate::snapshot(window, &format!("{path}.collapsed.png")));
+                        }
+                    }
+                    click(&header, window, &id).await;
+                    self.set_chat_mode(chat_mode);
+                    glib::timeout_future(Duration::from_millis(150)).await;
+                    let persisted = row.expanded.get();
+                    if !row.expanded.get() { click(&header, window, &id).await; }
+                    if phase == "running" {
+                        self.thinking_delta("\nA live update must preserve expansion.");
+                        glib::timeout_future(Duration::from_millis(150)).await;
+                    }
+                    let live_preserved = row.expanded.get();
+                    let mut resized = true;
+                    let mut resize_measure = None;
+                    if long {
+                        window.set_default_size(window.width(), 420);
+                        resized = false;
+                        for _ in 0..30 {
+                            glib::timeout_future(Duration::from_millis(50)).await;
+                            if row.expanded.get() && window.height() <= 420
+                                && row.body.height() <= (window.height() * 3 / 5).min(THINK_EXPANDED_HEIGHT) + 16 {
+                                resized = true;
+                                break;
+                            }
+                        }
+                        resize_measure = Some((window.height(), row.body.height()));
+                        window.set_default_size(window.width(), 720);
+                        for _ in 0..30 {
+                            glib::timeout_future(Duration::from_millis(50)).await;
+                            if window.height() == 720 { break; }
+                        }
+                    }
+                    click(&row.body, window, &id).await;
+                    let body_closed = !row.expanded.get();
+                    let body_selection = row.content.selection_bounds();
+                    let mut body_reopens = true;
+                    if !chat_mode {
+                        click(&row.body, window, &id).await;
+                        body_reopens = row.expanded.get();
+                    }
+                    if !row.expanded.get() { click(&header, window, &id).await; }
+                    // Actual pointer dragging must still select text, not fold it.
+                    let mut selected = true;
+                    let mut double_selected = true;
+                    let mut scroll_preserved = true;
+                    if long {
+                        let rect = row.body.compute_bounds(window).unwrap();
+                        let x = (rect.x() + 24.0).round().to_string();
+                        let y = (rect.y() + 24.0).round().to_string();
+                        let end = (rect.x() + 180.0).round().to_string();
+                        input(&["mousemove", "--window", &id, &end, &y]);
+                        glib::timeout_future(Duration::from_millis(80)).await;
+                        input(&["click", "--repeat", "2", "--delay", "70", "1"]);
+                        glib::timeout_future(Duration::from_millis(550)).await;
+                        double_selected = row.content.selection_bounds().is_some() && row.expanded.get();
+                        row.content.select_region(0, 0);
+                        input(&["mousemove", "--window", &id, &x, &y]);
+                        glib::timeout_future(Duration::from_millis(80)).await;
+                        input(&["mousedown", "1", "mousemove", "--window", &id, &end, &y, "mouseup", "1"]);
+                        glib::timeout_future(Duration::from_millis(550)).await;
+                        selected = row.content.selection_bounds().is_some() && row.expanded.get();
+                        input(&["mousemove", "--window", &id, &x, &y]);
+                        glib::timeout_future(Duration::from_millis(80)).await;
+                        input(&["click", "4"]);
+                        glib::timeout_future(Duration::from_millis(200)).await;
+                        scroll_preserved = row.expanded.get();
+                    }
+                    let mut repeated = true;
+                    for _ in 0..4 {
+                        let was = row.expanded.get();
+                        click(&header, window, &id).await;
+                        repeated &= row.expanded.get() != was;
+                    }
+                    let rect = header.compute_bounds(window).unwrap();
+                    let x = (rect.x() + rect.width() / 2.0).round().to_string();
+                    let y = (rect.y() + rect.height() / 2.0).round().to_string();
+                    let was = row.expanded.get();
+                    input(&["mousemove", "--window", &id, &x, &y]);
+                    glib::timeout_future(Duration::from_millis(80)).await;
+                    input(&["click", "--repeat", "2", "--delay", "70", "1"]);
+                    glib::timeout_future(Duration::from_millis(550)).await;
+                    let rapid = row.expanded.get() == was;
+                    header.grab_focus();
+                    let was = row.expanded.get();
+                    input(&["key", "space"]);
+                    glib::timeout_future(Duration::from_millis(250)).await;
+                    let keyboard = row.expanded.get() != was;
+                    let was = row.expanded.get();
+                    if phase == "running" {
+                        self.thinking_end("");
+                        glib::timeout_future(Duration::from_millis(150)).await;
+                    }
+                    let finish_preserved = row.expanded.get() == was;
+                    cases.push(json!({"chat":chat_mode,"phase":phase,"long":long,
+                        "opened":opened,"before":before,"opened_height":opened_height,
+                        "closed":closed,"closed_height":closed_height,"persisted":persisted,
+                        "live_preserved":live_preserved,"finish_preserved":finish_preserved,
+                        "body_closed":body_closed,"body_selection":body_selection,
+                        "body_reopens":body_reopens,"resized":resized,"resize_measure":resize_measure,
+                        "selected":selected,"double_selected":double_selected,"scroll_preserved":scroll_preserved,
+                        "repeated":repeated,"rapid":rapid,"keyboard":keyboard}));
+                }
+            }
+        }
+        json!({"physical_pointer":true,"width":window.width(),"cases":cases})
+    }
+
+    pub async fn qa_long_session(self: &Rc<Self>) -> Value {
+        let messages: Vec<_> = (0..10_000).map(|index| match index % 3 {
+            0 => json!({"role":"user","content":format!("Question {index}: {}", "ação 漢字 🤔 ".repeat(80))}),
+            1 => json!({"role":"assistant","content":[{"type":"thinking","thinking":"**Checking thinking clamp behavior**"},
+                {"type":"text","text":format!("## Answer {index}\n\n**Formatted** and `code`.\n\n{}", "Long session text. ".repeat(100))}]}),
+            _ => json!({"role":"toolResult","tool":"bash","toolCallId":format!("tool-{index}"),
+                "content":[{"type":"text","text":"output\n".repeat(100)}]}),
+        }).collect();
+        let started = std::time::Instant::now();
+        self.load_messages(&messages);
+        let initial_start = self.history_start.get();
+        let initial_widgets = self.list.observe_children().n_items();
+        glib::timeout_future(Duration::from_millis(200)).await;
+        for _ in 0..10 {
+            self.load_earlier();
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        let paged_start = self.history_start.get();
+        let retained = (self.thinking_rows.borrow().len(), self.tool_rows.borrow().len());
+        self.begin_assistant();
+        let text = "# Live formatting\n\n**Bold before completion** and `code`.\n\n".repeat(1000);
+        for chunk in text.as_bytes().chunks(173) {
+            self.assistant_delta(7, std::str::from_utf8(chunk).unwrap());
+        }
+        glib::timeout_future(Duration::from_millis(180)).await;
+        let live_heading = self.list.last_child().is_some_and(|wrapper| {
+            let mut found = false;
+            fn visit(widget: &gtk::Widget, found: &mut bool) {
+                *found |= widget.has_css_class("md-h1");
+                let mut child = widget.first_child();
+                while let Some(current) = child { child = current.next_sibling(); visit(&current, found); }
+            }
+            visit(&wrapper, &mut found);
+            found
+        });
+        self.assistant_text_end(7, &text);
+        self.assistant_final(&json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":""},{"type":"thinking","thinking":""},{"type":"thinking","thinking":""},
+            {"type":"thinking","thinking":""},{"type":"thinking","thinking":""},{"type":"thinking","thinking":""},
+            {"type":"thinking","thinking":""},{"type":"text","text":text}]}));
+        let count = self.messages.borrow().len();
+        self.load_messages(&messages);
+        let reloaded = self.history_start.get();
+        self.thinking_start("high");
+        self.thinking_delta(&"漢".repeat(400_000));
+        self.thinking_end("**Checking thinking clamp behavior**");
+        self.expand_thinking();
+        self.tool_append("unicode-long-output", &"漢".repeat(400_000));
+        let unicode_tool_bytes = self.inner.borrow().tools["unicode-long-output"].text.borrow().len();
+        glib::timeout_future(Duration::from_millis(450)).await;
+        let peak_kib = std::fs::read_to_string("/proc/self/status").ok().and_then(|text|
+            text.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse::<u64>().ok()));
+        json!({"messages":messages.len(),"initial_start":initial_start,"initial_widgets":initial_widgets,
+            "paged_start":paged_start,"retained":retained,"live_heading":live_heading,
+            "final_count":count,"reloaded_start":reloaded,"elapsed_ms":started.elapsed().as_millis(),
+            "unicode_tool_bytes":unicode_tool_bytes,
+            "peak_rss_kib":peak_kib,
+            "thought_title":self.thinking_rows.borrow().last().map(|row| row.title.text().to_string())})
     }
 
     fn render_messages(&self, messages: &[Value]) {
@@ -2449,7 +2736,8 @@ impl ToolRow {
         let mut text = self.text.borrow_mut();
         text.push_str(delta);
         if text.len() > TOOL_STORE_CHARS * 2 {
-            let keep_from = text.len() - TOOL_STORE_CHARS;
+            let mut keep_from = text.len() - TOOL_STORE_CHARS;
+            while !text.is_char_boundary(keep_from) { keep_from += 1; }
             text.drain(..keep_from);
             self.rendered.set(0);
         }
@@ -2658,6 +2946,26 @@ fn thinking_height(expanded: bool) -> i32 {
     }
 }
 
+fn size_thinking_viewport(body: &gtk::ScrolledWindow, content: &gtk::Label, expanded: bool) {
+    let available = body.root().and_then(|root| root.downcast::<gtk::Window>().ok())
+        .map_or(THINK_EXPANDED_HEIGHT, |window| (window.height() * 3 / 5).max(THINK_MAX_HEIGHT));
+    let cap = if expanded { available.min(THINK_EXPANDED_HEIGHT) } else { THINK_MAX_HEIGHT };
+    // A maximum alone can still be squeezed to the folded height by an outer
+    // scroller. Reserve measured content, never empty space for a short thought.
+    body.set_min_content_height(0);
+    body.set_max_content_height(cap);
+    if expanded {
+        let context = body.style_context();
+        let padding = context.padding();
+        let border = context.border();
+        let width = body.parent().map_or(body.width(), |parent| parent.width())
+            - i32::from(padding.left() + padding.right() + border.left() + border.right());
+        let minimum = content.measure(gtk::Orientation::Horizontal, -1).0;
+        let natural = content.measure(gtk::Orientation::Vertical, width.max(minimum).max(1)).1;
+        body.set_min_content_height(natural.min(cap));
+    }
+}
+
 fn apply_thinking_state(
     expanded: &Rc<Cell<bool>>,
     chat_mode: &Cell<bool>,
@@ -2665,6 +2973,7 @@ fn apply_thinking_state(
     body: &gtk::ScrolledWindow,
     content: &gtk::Label,
     text: &Rc<RefCell<String>>,
+    shown: &Cell<usize>,
     next: bool,
 ) {
     expanded.set(next);
@@ -2673,17 +2982,102 @@ fn apply_thinking_state(
         if next { "chevron-down" } else { "chevron-right" },
         Tone::Muted,
     );
-    body.set_max_content_height(thinking_height(next));
-    body.set_min_content_height(if next { thinking_height(true) } else { 0 });
     body.set_visible(!chat_mode.get() || next);
-    body.queue_resize();
     let borrowed = text.borrow();
+    let borrowed = &borrowed[..shown.get().min(borrowed.len())];
     let display = if next {
-        think_clip(borrowed.as_str(), THINK_FULL_CHARS)
+        think_clip(borrowed, THINK_FULL_CHARS)
     } else {
-        think_tail(borrowed.as_str(), THINK_TAIL_CHARS)
+        think_tail(borrowed, THINK_TAIL_CHARS)
     };
     content.set_text(&display);
+    size_thinking_viewport(body, content, next);
+    if let Some(root) = body.parent() {
+        if let Some(header) = root.first_child() {
+            header.update_state(&[gtk::accessible::State::Expanded(Some(next))]);
+            header.set_tooltip_text(Some(if next { "Collapse thought" } else { "Expand thought" }));
+        }
+        root.queue_resize();
+    }
+}
+
+fn wire_thought_body_click(
+    body: &gtk::ScrolledWindow,
+    content: &gtk::Label,
+    generation: Rc<Cell<u64>>,
+    toggle: Rc<dyn Fn()>,
+) {
+    use gtk::gdk::EventType;
+    // Observe raw events without claiming the label's selection/drag gestures.
+    let events = gtk::EventControllerLegacy::new();
+    events.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak_body = body.downgrade();
+    let weak_content = content.downgrade();
+    let pressed = Cell::new(None::<(f64, f64, bool)>);
+    let last_press = Cell::new(None::<(u32, f64, f64)>);
+    events.connect_event(move |_, event| {
+        let settings = gtk::Settings::default();
+        let delay = settings.as_ref().map_or(0, |s| s.gtk_double_click_time().max(0) as u64);
+        let threshold = settings.as_ref().map_or(0.0, |s| f64::from(s.gtk_dnd_drag_threshold()));
+        let distance = settings.as_ref().map_or(0.0, |s| f64::from(s.gtk_double_click_distance()));
+        let primary = event.downcast_ref::<gtk::gdk::ButtonEvent>()
+            .is_none_or(|button| button.button() == gtk::gdk::BUTTON_PRIMARY);
+        if matches!(event.event_type(), EventType::TouchCancel | EventType::Scroll) {
+            pressed.set(None);
+            generation.set(generation.get().wrapping_add(1));
+            return glib::Propagation::Proceed;
+        }
+        if let Some((x, y)) = event.position() {
+            match event.event_type() {
+                EventType::ButtonPress | EventType::TouchBegin => {
+                    generation.set(generation.get().wrapping_add(1));
+                    let multiple = last_press.get().is_some_and(|(time, px, py)|
+                        u64::from(event.time().wrapping_sub(time)) <= delay
+                            && (px - x).abs() <= distance && (py - y).abs() <= distance);
+                    last_press.set(Some((event.time(), x, y)));
+                    pressed.set(primary.then_some((x, y, !multiple)));
+                }
+                EventType::MotionNotify | EventType::TouchUpdate => {
+                    if pressed.get().is_some_and(|(px, py, _)| (px - x).abs() > threshold || (py - y).abs() > threshold) {
+                        pressed.set(None);
+                        last_press.set(None);
+                    }
+                }
+                EventType::ButtonRelease | EventType::TouchEnd if primary => {
+                    if let Some((px, py, true)) = pressed.take() {
+                        if (px - x).abs() <= threshold && (py - y).abs() <= threshold {
+                            if let Some(body) = weak_body.upgrade() {
+                                let scrollbar = body.root().and_then(|root| root.downcast::<gtk::Window>().ok())
+                                    .and_then(|window| body.compute_bounds(&window))
+                                    .and_then(|rect| body.pick(x - f64::from(rect.x()), y - f64::from(rect.y()), gtk::PickFlags::DEFAULT))
+                                    .is_some_and(|hit| hit.is::<gtk::Scrollbar>()
+                                        || hit.ancestor(gtk::Scrollbar::static_type()).is_some());
+                                if !scrollbar {
+                                    let ticket = generation.get();
+                                    let generation = generation.clone();
+                                    let toggle = toggle.clone();
+                                    let weak_body = weak_body.clone();
+                                    let weak_content = weak_content.clone();
+                                    // Wait out double/triple clicks: selecting a word or
+                                    // dragging text must never collapse the card.
+                                    glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+                                        if generation.get() == ticket
+                                            && weak_body.upgrade().is_some_and(|body| body.is_mapped())
+                                            && weak_content.upgrade().is_some_and(|content| content.selection_bounds().is_none()) {
+                                            toggle();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    body.add_controller(events);
 }
 
 #[derive(Clone)]
@@ -2696,7 +3090,14 @@ struct ThinkingRow {
     text: Rc<RefCell<String>>,
     expanded: Rc<Cell<bool>>,
     render_scheduled: Rc<Cell<bool>>,
-    chat_mode: Cell<bool>,
+    chat_mode: Rc<Cell<bool>>,
+    smooth: Rc<Cell<bool>>,
+    shown: Rc<Cell<usize>>,
+    updated: Rc<Cell<std::time::Instant>>,
+    pacer: Rc<RefCell<crate::streaming::Pacer>>,
+    done: Rc<Cell<bool>>,
+    subject: Rc<RefCell<Option<String>>>,
+    follow: Rc<Cell<bool>>,
 }
 
 impl ThinkingRow {
@@ -2706,9 +3107,11 @@ impl ThinkingRow {
         let chevron = icons::icon("chevron-right", Tone::Muted);
         chevron.add_css_class("tool-chevron");
 
-        let title = gtk::Label::new(Some("Thinking..."));
+        let title = gtk::Label::new(Some("Working..."));
         title.add_css_class("thinking-title");
         title.set_xalign(0.0);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_hexpand(true);
         set_thinking_level(&title, level);
 
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -2719,7 +3122,8 @@ impl ThinkingRow {
         let head_button = gtk::Button::new();
         head_button.add_css_class("thinking-head");
         head_button.set_halign(gtk::Align::Fill);
-        head_button.set_tooltip_text(Some("click to expand or collapse"));
+        head_button.set_tooltip_text(Some("Expand thought"));
+        head_button.update_state(&[gtk::accessible::State::Expanded(Some(false))]);
         head_button.set_cursor_from_name(Some("pointer"));
         head.set_hexpand(true);
         head_button.set_child(Some(&head));
@@ -2727,6 +3131,8 @@ impl ThinkingRow {
         let content = gtk::Label::new(None);
         content.add_css_class("thinking-text");
         content.set_xalign(0.0);
+        content.set_yalign(0.0);
+        content.set_valign(gtk::Align::Start);
         content.set_wrap(true);
         content.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         content.set_selectable(true);
@@ -2741,34 +3147,65 @@ impl ThinkingRow {
             .build();
         body.add_css_class("thinking-body");
         body.set_hexpand(true);
+        body.set_valign(gtk::Align::Start);
         body.set_child(Some(&content));
 
         root.append(&head_button);
         root.append(&body);
 
         let expanded = Rc::new(Cell::new(false));
-        let chat_mode = Cell::new(false);
+        let chat_mode = Rc::new(Cell::new(false));
         let text = Rc::new(RefCell::new(String::new()));
         let render_scheduled = Rc::new(Cell::new(false));
+        let shown = Rc::new(Cell::new(0));
+        let follow = Rc::new(Cell::new(true));
+        let follow_c = follow.clone();
+        let weak_body = body.downgrade();
+        body.vadjustment().connect_changed(move |_| {
+            if follow_c.get() {
+                if let Some(body) = weak_body.upgrade() { scroll_thinking_to_end(&body); }
+            }
+        });
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let follow_c = follow.clone();
+        let weak_body = body.downgrade();
+        wheel.connect_scroll(move |_, _, dy| {
+            if dy < 0.0 {
+                follow_c.set(false);
+                if let Some(body) = weak_body.upgrade() { body.remove_css_class("following-thought"); }
+            }
+            glib::Propagation::Proceed
+        });
+        body.add_controller(wheel);
         {
             let expanded_c = expanded.clone();
-            let body_c = body.clone();
-            let chevron_c = chevron.clone();
-            let content_c = content.clone();
+            let body_c = body.downgrade();
+            let chevron_c = chevron.downgrade();
+            let content_c = content.downgrade();
             let text_c = text.clone();
             let chat_mode_c = chat_mode.clone();
-            head_button.connect_clicked(move |_| {
+            let shown_c = shown.clone();
+            let generation = Rc::new(Cell::new(0_u64));
+            let generation_c = generation.clone();
+            let toggle: Rc<dyn Fn()> = Rc::new(move || {
+                generation_c.set(generation_c.get().wrapping_add(1));
+                let (Some(body), Some(chevron), Some(content)) =
+                    (body_c.upgrade(), chevron_c.upgrade(), content_c.upgrade()) else { return; };
                 let next = !expanded_c.get();
                 apply_thinking_state(
                     &expanded_c,
                     &chat_mode_c,
-                    &chevron_c,
-                    &body_c,
-                    &content_c,
+                    &chevron,
+                    &body,
+                    &content,
                     &text_c,
+                    &shown_c,
                     next,
                 );
             });
+            let toggle_c = toggle.clone();
+            head_button.connect_clicked(move |_| toggle_c());
+            wire_thought_body_click(&body, &content, generation, toggle);
         }
         Self {
             root,
@@ -2780,6 +3217,13 @@ impl ThinkingRow {
             expanded,
             render_scheduled,
             chat_mode,
+            smooth: Rc::new(Cell::new(false)),
+            shown,
+            updated: Rc::new(Cell::new(std::time::Instant::now())),
+            pacer: Rc::new(RefCell::new(crate::streaming::Pacer::default())),
+            done: Rc::new(Cell::new(false)),
+            subject: Rc::new(RefCell::new(None)),
+            follow,
         }
     }
 
@@ -2791,36 +3235,38 @@ impl ThinkingRow {
             &self.body,
             &self.content,
             &self.text,
+            &self.shown,
             expanded,
         );
         self.root.queue_resize();
     }
 
     fn show_running(&self) {
-        self.title.set_text("Thinking...");
+        self.done.set(false);
+        self.update_title();
     }
 
     fn show_done(&self) {
-        self.title.set_text("thought");
+        self.smooth.set(false);
+        self.done.set(true);
         self.render_now();
     }
 
     fn set_chat_mode(&self, chat: bool) {
         self.chat_mode.set(chat);
-        if chat {
-            self.set_expanded(false);
-        } else {
-            self.body.set_visible(true);
-        }
+        self.body.set_visible(!chat || self.expanded.get());
     }
 
     fn push(&self, delta: &str) {
+        self.updated.set(std::time::Instant::now());
         {
             let mut text = self.text.borrow_mut();
             text.push_str(delta);
             if text.len() > THINK_STORE_CHARS * 2 {
-                let keep_from = text.len() - THINK_STORE_CHARS;
+                let mut keep_from = text.len() - THINK_STORE_CHARS;
+                while !text.is_char_boundary(keep_from) { keep_from += 1; }
                 text.drain(..keep_from);
+                self.shown.set(0);
             }
         }
         self.schedule_render();
@@ -2831,7 +3277,8 @@ impl ThinkingRow {
             return;
         }
         let row = self.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(THINK_RENDER_MS), move || {
+        let delay = if self.smooth.get() { crate::streaming::FRAME_MS } else { THINK_RENDER_MS };
+        glib::timeout_add_local_once(std::time::Duration::from_millis(delay), move || {
             row.render_scheduled.set(false);
             row.render_now();
         });
@@ -2839,20 +3286,45 @@ impl ThinkingRow {
 
     fn render_now(&self) {
         let text = self.text.borrow();
+        if let Some(subject) = crate::streaming::thought_subject(&text) {
+            *self.subject.borrow_mut() = Some(subject);
+        }
+        self.update_title();
+        let end = self.pacer.borrow_mut().reveal_end(&text, self.shown.get().min(text.len()),
+            self.updated.get().elapsed(), self.smooth.get());
+        self.shown.set(end);
+        let pending = end < text.len();
+        let text = &text[..end];
         let display = if self.expanded.get() {
             think_clip(&text, THINK_FULL_CHARS)
         } else {
             think_tail(&text, THINK_TAIL_CHARS)
         };
+        let follow = self.body.vadjustment();
+        let at_end = follow.upper() - follow.page_size() - follow.value() < 24.0;
+        self.follow.set(!self.expanded.get() || at_end);
         self.content.set_text(&display);
-        if !self.expanded.get() {
+        size_thinking_viewport(&self.body, &self.content, self.expanded.get());
+        if !self.expanded.get() || at_end {
             scroll_thinking_to_end(&self.body);
         }
+        if pending { self.schedule_render(); }
     }
 
     fn set_text(&self, text: &str) {
+        self.shown.set(0);
+        *self.pacer.borrow_mut() = crate::streaming::Pacer::default();
         *self.text.borrow_mut() = text.to_string();
         self.render_now();
+    }
+
+    fn update_title(&self) {
+        if let Some(subject) = self.subject.borrow().as_ref() {
+            let subject = glib::markup_escape_text(subject);
+            self.title.set_markup(&format!("{}<b>{subject}</b>", if self.done.get() { "Thought on " } else { "" }));
+        } else {
+            self.title.set_text(if self.done.get() { "Thought" } else { "Working..." });
+        }
     }
 }
 
@@ -2868,7 +3340,23 @@ fn set_thinking_level(label: &gtk::Label, level: &str) {
 }
 
 fn scroll_thinking_to_end(body: &gtk::ScrolledWindow) {
-    let adjustment = body.vadjustment();
-    let bottom = (adjustment.upper() - adjustment.page_size()).max(0.0);
-    adjustment.set_value(bottom);
+    if body.has_css_class("following-thought") { return; }
+    body.add_css_class("following-thought");
+    let weak = body.downgrade();
+    let started = std::time::Instant::now();
+    body.add_tick_callback(move |_, _| {
+        let Some(body) = weak.upgrade() else { return glib::ControlFlow::Break };
+        if !body.has_css_class("following-thought") { return glib::ControlFlow::Break; }
+        let adjustment = body.vadjustment();
+        let bottom = (adjustment.upper() - adjustment.page_size()).max(0.0);
+        let distance = bottom - adjustment.value();
+        let animate = gtk::Settings::default().is_some_and(|settings| settings.is_gtk_enable_animations());
+        if !animate || distance.abs() < 0.5 || started.elapsed() > Duration::from_millis(400) {
+            adjustment.set_value(bottom);
+            body.remove_css_class("following-thought");
+            return glib::ControlFlow::Break;
+        }
+        adjustment.set_value(adjustment.value() + distance * 0.22);
+        glib::ControlFlow::Continue
+    });
 }

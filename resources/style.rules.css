@@ -38,7 +38,7 @@
   --dur-pulso: 1200ms;
   --dur-passo: 150ms;
   --dur-passo-duplo: 300ms;
-  --raio-pill: 999px;
+  --raio-pill: 0;
   --esp-alvo: var(--altura-controle);
   --cor-accent: var(--cor-acento);
   --cor-text: var(--cor-texto);
@@ -46,6 +46,17 @@
   /* Action artwork shares a 24px slot; chevrons and task markers are secondary. */
   --icone-acao: 24px;
   --icone-detalhe: 16px;
+}
+
+/* Square native descendants too (switch sliders, checks and dropdown rows). */
+* {
+  border-radius: var(--raio-botao);
+}
+
+/* Pointer focus and tooltip activation are not keyboard navigation. */
+*:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
 }
 
 window {
@@ -242,7 +253,7 @@ separator {
 
 .nav-item.active .nav-indicator {
   background-color: @accent;
-  background-image: linear-gradient(180deg, @accent 0 62%, @thread_blue 62% 100%);
+  background-image: linear-gradient(180deg, @accent 0, @accent 62%, @thread_blue 62%, @thread_blue 100%);
 }
 
 .nav-label,
@@ -370,13 +381,15 @@ separator {
 }
 
 @keyframes session-breathe {
-  0%, 100% { opacity: 0.35; }
+  0% { opacity: 0.35; }
   50% { opacity: 1; }
+  100% { opacity: 0.35; }
 }
 
 @keyframes session-bar {
-  0%, 100% { opacity: 0.3; }
+  0% { opacity: 0.3; }
   50% { opacity: 1; }
+  100% { opacity: 0.3; }
 }
 
 .session-name {
@@ -438,7 +451,7 @@ separator {
 .conn-dot {
   min-width: 6px;
   min-height: 6px;
-  border-radius: 50%;
+  border-radius: var(--raio-botao);
   background-color: @dim;
 }
 
@@ -1262,7 +1275,7 @@ popover.palette-popup > contents {
 }
 
 .palette-badge {
-  border-radius: 999px;
+  border-radius: var(--raio-botao);
   font-family: "JetBrains Mono", monospace;
   font-size: 11px;
   letter-spacing: 0.08em;
@@ -1766,7 +1779,7 @@ entry.plugin-entry:focus-within {
 
 
 .composer-queue {
-  border-radius: 999px;
+  border-radius: var(--raio-botao);
   font-family: "JetBrains Mono", monospace;
   font-size: 11px;
   color: @muted;
@@ -2097,9 +2110,9 @@ button:focus-visible,
 entry:focus-visible,
 textview:focus-visible,
 row:focus-visible,
-.pi-dialog button:focus,
-.pi-dialog entry:focus,
-.pi-dialog textview:focus,
+.pi-dialog button:focus-visible,
+.pi-dialog entry:focus-visible,
+.pi-dialog textview:focus-visible,
 .dialog-option:focus-visible,
 .dialog-accept:focus-visible,
 .dialog-cancel:focus-visible {
@@ -2168,8 +2181,8 @@ modelbutton:hover {
   border-radius: 0;
 }
 
-menuitem:focus,
-modelbutton:focus {
+menuitem:focus-visible,
+modelbutton:focus-visible {
   outline: 1px solid @accent;
   outline-offset: -1px;
   box-shadow: none;
@@ -2914,7 +2927,7 @@ popover.context-popover > contents {
 .settings-tab.active,
 .settings-tab:checked {
   border-bottom-color: transparent;
-  background-image: linear-gradient(90deg, @accent 0 62%, @thread_blue 62% 100%);
+  background-image: linear-gradient(90deg, @accent 0, @accent 62%, @thread_blue 62%, @thread_blue 100%);
   background-size: 100% 1px;
   background-repeat: no-repeat;
   background-position: bottom;

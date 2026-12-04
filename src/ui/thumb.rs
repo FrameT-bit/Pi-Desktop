@@ -1,6 +1,4 @@
 
-use std::f64::consts::PI;
-
 use gtk::prelude::*;
 
 use crate::images;
@@ -52,7 +50,7 @@ pub fn from_texture(
     area.set_valign(gtk::Align::Start);
 
     area.set_draw_func(move |_, cr, width, height| {
-        rounded_rect(cr, width as f64, height as f64, 6.0);
+        cr.rectangle(0.0, 0.0, width as f64, height as f64);
         cr.clip();
         cr.scale(
             width as f64 / source_w as f64,
@@ -69,18 +67,4 @@ pub fn from_texture(
     frame.set_overflow(gtk::Overflow::Hidden);
     frame.append(&area);
     Some(frame)
-}
-
-fn rounded_rect(cr: &gtk::cairo::Context, width: f64, height: f64, radius: f64) {
-    let radius = radius.min(width / 2.0).min(height / 2.0);
-    if radius <= 0.0 {
-        cr.rectangle(0.0, 0.0, width, height);
-        return;
-    }
-    cr.new_sub_path();
-    cr.arc(width - radius, radius, radius, -PI / 2.0, 0.0);
-    cr.arc(width - radius, height - radius, radius, 0.0, PI / 2.0);
-    cr.arc(radius, height - radius, radius, PI / 2.0, PI);
-    cr.arc(radius, radius, radius, PI, 3.0 * PI / 2.0);
-    cr.close_path();
 }

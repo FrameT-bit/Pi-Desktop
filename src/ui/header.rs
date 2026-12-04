@@ -585,11 +585,7 @@ fn rebuild_menu(
     palette.clear();
     preferred.set(0);
     if state.models.is_empty() {
-        palette.note(if palette.is_open() {
-            "Loading..."
-        } else {
-            "no model — waiting for the Pi"
-        });
+        palette.note("No visible models. Check Settings > Providers or wait for Pi to connect.");
         return;
     }
     let query = state.query.to_lowercase();

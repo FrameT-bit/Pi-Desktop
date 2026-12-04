@@ -14,6 +14,8 @@ mod images;
 mod logos;
 mod loops;
 mod markdown;
+mod streaming;
+mod queued;
 mod mcp;
 mod mentions;
 mod plugins;
@@ -25,6 +27,7 @@ mod state;
 mod subagents;
 mod title;
 mod theme;
+mod theme_transition;
 mod theme_catalog;
 mod tokens;
 mod tree;
@@ -108,6 +111,9 @@ fn maybe_snapshot(app: &adw::Application) {
     glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
         let qa_ready = std::env::var_os("PI_DESKTOP_SNAPSHOT_ON_REPORT").is_some()
             && std::env::var("PI_DESKTOP_QA_REPORT").is_ok_and(|path| std::path::Path::new(&path).is_file());
+        if std::env::var_os("PI_DESKTOP_SNAPSHOT_ON_REPORT").is_some() && !qa_ready {
+            return snapshot_timeout(begin, wait);
+        }
         if begin.elapsed() < wait && !qa_ready {
             return glib::ControlFlow::Continue;
         }
@@ -245,6 +251,7 @@ fn render_widget(widget: &gtk::Widget, window: &gtk::Window, path: &str) -> bool
     }
     let viewport = gtk::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
     let texture = renderer.render_texture(&node, Some(&viewport));
+    renderer.unrealize();
     texture.save_to_png(path).is_ok()
 }
 

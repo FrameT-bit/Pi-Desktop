@@ -60,6 +60,7 @@ pub fn show(parent: &impl IsA<gtk::Window>) {
     window.set_modal(true);
     window.set_destroy_with_parent(true);
     window.set_decorated(false);
+    window.set_resizable(true);
     if let Some(app) = parent.as_ref().application() {
         window.set_application(Some(&app));
     }
@@ -79,10 +80,17 @@ pub fn show(parent: &impl IsA<gtk::Window>) {
     header.add_css_class("pi-dialog-header");
     header.append(&title);
     header.append(&escape);
+    let close = gtk::Button::with_label("Close");
+    close.add_css_class("dialog-cancel");
+    close.add_css_class("shortcuts-close");
+    let window_c = window.clone();
+    close.connect_clicked(move |_| window_c.close());
+    header.append(&close);
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
     body.add_css_class("pi-dialog-body");
     body.set_vexpand(true);
+    let mut shortcut_rows = Vec::new();
 
     for (group, rows) in GROUPS {
         let label = gtk::Label::new(Some(group));
@@ -92,10 +100,15 @@ pub fn show(parent: &impl IsA<gtk::Window>) {
 
         for (keys, description) in rows.iter() {
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            line.add_css_class("shortcut-row");
             let key = gtk::Label::new(Some(keys));
             key.add_css_class("palette-name");
             key.set_xalign(0.0);
-            key.set_size_request(220, -1);
+            key.set_width_chars(20);
+            key.set_max_width_chars(20);
+            key.set_wrap(true);
+            key.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            key.set_valign(gtk::Align::Start);
             let desc = gtk::Label::new(Some(description));
             desc.add_css_class("palette-desc");
             desc.set_xalign(0.0);
@@ -104,14 +117,34 @@ pub fn show(parent: &impl IsA<gtk::Window>) {
             line.append(&key);
             line.append(&desc);
             body.append(&line);
+            shortcut_rows.push((line, key));
         }
     }
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("pi-dialog");
     root.append(&header);
-    root.append(&body);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vexpand(true)
+        .child(&body)
+        .build();
+    root.append(&scroll);
     window.set_child(Some(&root));
+    let previous_width = std::cell::Cell::new(0);
+    window.add_tick_callback(move |window, _| {
+        if previous_width.replace(window.width()) != window.width() {
+            let narrow = window.width() < 560;
+            for (line, key) in &shortcut_rows {
+                line.set_orientation(if narrow { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
+                line.set_spacing(if narrow { 4 } else { 12 });
+                key.set_width_chars(if narrow { -1 } else { 20 });
+                key.set_max_width_chars(if narrow { -1 } else { 20 });
+            }
+        }
+        glib::ControlFlow::Continue
+    });
 
     let key = gtk::EventControllerKey::new();
     key.set_propagation_phase(gtk::PropagationPhase::Capture);

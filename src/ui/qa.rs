@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gtk::prelude::*;
+use adw::prelude::AdwApplicationWindowExt;
 use serde_json::{json, Value};
 
 use super::AppUi;
@@ -151,7 +152,272 @@ pub(super) fn schedule(ui: &Rc<AppUi>) {
                 ui.open_settings_tab("PERSONALIZATION");
             }
             let mut feature = Value::Null;
-            if matches!(scenario.as_str(), "live-stream" | "live-wait") {
+            if scenario.starts_with("queue-") {
+                ui.chat.clear();
+                let mut running_after_abort_ack = None;
+                if scenario == "queue-idle" {
+                    ui.handle_queue("fixture-queue-one");
+                } else {
+                    ui.composer.set_text("fixture-queue-hold");
+                    ui.submit(super::composer::SubmitKind::Enter);
+                    glib::timeout_future(Duration::from_millis(180)).await;
+                    ui.composer.set_text("fixture-queue-one");
+                    ui.submit(super::composer::SubmitKind::AltEnter);
+                    ui.handle_queue("fixture-queue-two");
+                    glib::timeout_future(Duration::from_millis(100)).await;
+                    if scenario == "queue-stop" {
+                        ui.stop();
+                        glib::timeout_future(Duration::from_millis(520)).await;
+                        running_after_abort_ack = Some(ui.state.borrow().running);
+                    }
+                    if scenario == "queue-clear" { ui.escape_streaming(); }
+                    if scenario == "queue-background" { ui.new_session(); }
+                }
+                glib::timeout_future(Duration::from_millis(2300)).await;
+                let texts = label_texts(ui.chat.list.upcast_ref());
+                feature = json!({"running":ui.state.borrow().running,"pending":ui.state.borrow().pending_messages,
+                    "one":texts.iter().any(|text| text == "Completed fixture-queue-one"),
+                    "two":texts.iter().any(|text| text == "Completed fixture-queue-two"),
+                    "restored":ui.composer.text(),"pool":ui.pool.borrow().len(),
+                    "running_after_abort_ack":running_after_abort_ack,
+                    "session":ui.state.borrow().session_id});
+            } else if scenario.starts_with("provider-list-") {
+                use crate::providers::{Providers, Provider, Model};
+                let agent = crate::config::pi_agent_dir();
+                let mut store = Providers::load(&agent);
+                let mut provider = Provider::new("test");
+                provider.base_url = "http://127.0.0.1:1/v1".into();
+                provider.api = "openai-completions".into();
+                let count = if scenario.ends_with("short") { 2 } else { 9 };
+                provider.models = (0..count).map(|i| Model {
+                    id:format!("fixture-model-{i}"), name:format!("Model {i}"), ..Model::default()
+                }).collect();
+                store.upsert(&provider);
+                store.save_atomic(&agent).unwrap();
+                ui.open_settings_tab("PROVIDERS");
+                let settings = window("settings");
+                let expander = descendants(settings.upcast_ref()).into_iter().filter_map(|w| w.downcast::<gtk::Expander>().ok())
+                    .find(|expander| expander.label_widget().is_some_and(|label| label_texts(&label).iter().any(|t| t == "test"))).unwrap();
+                // Exercise the same nested scrolling at narrow and desktop widths,
+                // independent of the settings window's desktop-only navigation.
+                let parent = expander.parent().unwrap().downcast::<gtk::Box>().unwrap();
+                parent.remove(&expander);
+                settings.set_visible(false);
+                let width = if scenario.ends_with("390") { 390 } else { 1280 };
+                let outer = gtk::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk::PolicyType::Never).child(&expander).build();
+                let dialog = gtk::Window::builder().title("Provider list")
+                    .default_width(width).default_height(720).child(&outer).build();
+                expander.set_valign(gtk::Align::Start);
+                dialog.present();
+                expander.set_expanded(true);
+                glib::timeout_future(Duration::from_millis(650)).await;
+                let scroll = expander.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+                let rows: Vec<_> = descendants(expander.upcast_ref()).into_iter()
+                    .filter(|w| w.has_css_class("provider-model-row")).collect();
+                let viewport = scroll.vadjustment().page_size();
+                let initial: Vec<_> = rows.iter().map(|row| bounds(row,scroll.upcast_ref())).collect();
+                let adjustment = scroll.vadjustment();
+                let overflow = adjustment.upper() > viewport;
+                adjustment.set_value(adjustment.upper());
+                glib::timeout_future(Duration::from_millis(180)).await;
+                let last = bounds(rows.last().unwrap(),scroll.upcast_ref());
+                adjustment.set_value(0.0);
+                glib::timeout_future(Duration::from_millis(180)).await;
+                feature = json!({"width":dialog.width(),"rows":initial,"viewport":viewport,
+                    "scrolling":overflow,"last":last,"requested_height":scroll.min_content_height(),
+                    "actual_height":scroll.height(),"count":count,
+                    "foreground":crate::tokens::active("text"),"muted":crate::tokens::active("muted"),
+                    "background":crate::tokens::active("cardBgSoft"),
+                    "checkbox":bounds(&descendants(&rows[0]).into_iter()
+                        .find(|w| w.is::<gtk::CheckButton>()).unwrap(),scroll.upcast_ref())});
+            } else if scenario == "model-preferences" {
+                use crate::providers::{Providers, Provider, Model};
+                let agent = crate::config::pi_agent_dir();
+                let mut store = Providers::load(&agent);
+                let mut provider = Provider::new("test");
+                provider.base_url = "http://127.0.0.1:1/v1".into();
+                provider.api = "openai-completions".into();
+                provider.models = vec![Model { id:"fixture-cheap".into(), name:"Cheap".into(), ..Model::default() },
+                    Model { id:"fixture-other".into(), name:"Other".into(), ..Model::default() }];
+                provider.models.extend((0..7).map(|i| Model {
+                    id:format!("fixture-extra-{i}"), name:format!("Extra {i}"), ..Model::default()
+                }));
+                store.upsert(&provider);
+                store.save_atomic(&agent).unwrap();
+                ui.open_settings_tab("PROVIDERS");
+                let dialog = window("settings");
+                glib::timeout_future(Duration::from_millis(300)).await;
+                let expander = descendants(dialog.upcast_ref()).into_iter().filter_map(|w| w.downcast::<gtk::Expander>().ok())
+                    .find(|expander| expander.label_widget().is_some_and(|label| label_texts(&label).iter().any(|t| t == "test"))).unwrap();
+                let collapsed = !expander.is_expanded();
+                expander.set_expanded(true);
+                glib::timeout_future(Duration::from_millis(250)).await;
+                let widgets = descendants(dialog.upcast_ref());
+                let checks: Vec<_> = widgets.iter().filter_map(|w| w.downcast_ref::<gtk::CheckButton>())
+                    .filter(|check| check.tooltip_text().is_some_and(|text| text.starts_with("Show test/"))).collect();
+                let count = checks.len();
+                let model_scroll = expander.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+                let five_rows = widgets.iter().filter(|w| w.has_css_class("provider-model-row")).take(5)
+                    .all(|row| {
+                        let rect = bounds(row,model_scroll.upcast_ref());
+                        let y = rect[1].as_f64().unwrap();
+                        y >= 0.0 && y + rect[3].as_f64().unwrap() <= model_scroll.vadjustment().page_size() + 1.0
+                    });
+                let check = checks.iter().find(|check| check.tooltip_text().is_some_and(|text| text.contains("fixture-cheap"))).unwrap();
+                check.set_active(false);
+                let checkbox_bounds = bounds(check.upcast_ref(),dialog.upcast_ref());
+                let model_tab = widgets.iter().filter_map(|w| w.downcast_ref::<gtk::ToggleButton>())
+                    .find(|b| b.child().is_some_and(|child| label_texts(&child).iter().any(|text| text == "MODEL"))).unwrap();
+                model_tab.set_active(true);
+                let picker = widgets.iter().find(|w| w.has_css_class("default-model-picker")).unwrap().downcast_ref::<gtk::DropDown>().unwrap();
+                let list = picker.model().unwrap();
+                let selected = (0..list.n_items()).find(|i| list.item(*i).and_downcast::<gtk::StringObject>()
+                    .is_some_and(|item| item.string().contains("test/fixture-cheap"))).unwrap();
+                picker.set_selected(selected);
+                glib::timeout_future(Duration::from_millis(250)).await;
+                let picker_bounds = bounds(picker.upcast_ref(),dialog.upcast_ref());
+                let rounded_settings = rendered_rounding(&dialog);
+                button(dialog.upcast_ref(), |b| b.label().as_deref() == Some("save")).emit_clicked();
+                glib::timeout_future(Duration::from_millis(500)).await;
+                let config = ui.config.borrow().clone();
+                let mut saved = crate::config::Config::default();
+                saved.merge(&std::fs::read_to_string(crate::config::config_path().unwrap()).unwrap());
+                feature = json!({"collapsed":collapsed,"checkboxes":count,"five_rows":five_rows,
+                    "hidden":!config.model_visible("test","fixture-cheap"),"other_visible":config.model_visible("test","fixture-other"),
+                    "default":config.default_model,"saved_default":saved.default_model,
+                    "checkbox_bounds":checkbox_bounds,"picker_bounds":picker_bounds,
+                    "rounded_settings":rounded_settings,
+                    "saved_hidden":saved.hidden_models,"new_args":config.for_session(None,Some("new-fixture")).args(),
+                    "resume_args":config.for_session(Some("/fixture/old.jsonl"),None).args()});
+                for _ in 0..20 {
+                    if ui.state.borrow().connection.is_connected() { break; }
+                    glib::timeout_future(Duration::from_millis(100)).await;
+                }
+                ui.new_session();
+                for _ in 0..30 {
+                    if ui.state.borrow().model_provider == "test" { break; }
+                    glib::timeout_future(Duration::from_millis(100)).await;
+                }
+                feature["started_model"] = json!(format!("{}/{}",ui.state.borrow().model_provider,ui.state.borrow().model_id));
+            } else if scenario == "theme-fade" {
+                glib::timeout_future(Duration::from_millis(900)).await;
+                ui.theme.cycle();
+                glib::timeout_future(Duration::from_millis(100)).await;
+                let early = descendants(ui.window.upcast_ref()).into_iter().find(|w| w.has_css_class("theme-fade")).unwrap();
+                let early_opacity = early.opacity();
+                glib::timeout_future(Duration::from_millis(350)).await;
+                let later_opacity = early.opacity();
+                glib::timeout_future(Duration::from_millis(600)).await;
+                let cleaned = !descendants(ui.window.upcast_ref()).iter().any(|w| w.has_css_class("theme-fade"));
+                let settings = gtk::Settings::default().unwrap();
+                settings.set_gtk_enable_animations(false);
+                ui.theme.cycle();
+                let reduced = !descendants(ui.window.upcast_ref()).iter().any(|w| w.has_css_class("theme-fade"));
+                settings.set_gtk_enable_animations(true);
+                feature = json!({"early":early_opacity,"later":later_opacity,"cleaned":cleaned,"reduced":reduced});
+            } else if scenario == "long-session" {
+                feature = ui.chat.qa_long_session().await;
+            } else if scenario.starts_with("thought-clicks-") {
+                let chat = super::chat::ChatView::new(&ui.theme);
+                let width = if scenario.ends_with("390") { 390 } else { 1280 };
+                let dialog = gtk::Window::builder().title("Thought click proof").transient_for(&ui.window)
+                    .application(&ui.window.application().unwrap()).default_width(width).default_height(720)
+                    .decorated(false).child(&chat.root).build();
+                dialog.present();
+                glib::timeout_future(Duration::from_millis(300)).await;
+                feature = chat.qa_thought_clicks(&dialog).await;
+            } else if scenario.starts_with("thought-layout") {
+                let (chat, thought_window) = if scenario.ends_with("390") {
+                    let chat = super::chat::ChatView::new(&ui.theme);
+                    let dialog = gtk::Window::builder().title("Thought layout").transient_for(&ui.window)
+                        .application(&ui.window.application().unwrap()).default_width(390).default_height(500)
+                        .decorated(false).child(&chat.root).build();
+                    dialog.present();
+                    glib::timeout_future(Duration::from_millis(250)).await;
+                    (chat, dialog)
+                } else { (ui.chat.clone(), ui.window.clone().upcast::<gtk::Window>()) };
+                chat.clear();
+                chat.thinking_start("high");
+                chat.thinking_delta("**Creating temporary proof script**");
+                glib::timeout_future(Duration::from_millis(150)).await;
+                let first = descendants(chat.list.upcast_ref()).into_iter()
+                    .find(|w| w.has_css_class("thinking-title")).unwrap().downcast::<gtk::Label>().unwrap();
+                let first_title = first.text().to_string();
+                chat.thinking_delta("\n\n**Checking thinking clamp behavior**");
+                glib::timeout_future(Duration::from_millis(150)).await;
+                let second_title = first.text().to_string();
+                chat.thinking_end("**Checking thinking clamp behavior**");
+                chat.expand_thinking();
+                glib::timeout_future(Duration::from_millis(500)).await;
+                let body = descendants(chat.list.upcast_ref()).into_iter().find(|w| w.has_css_class("thinking-body")).unwrap();
+                feature = json!({"first":first_title,"second":second_title,"final":first.text().to_string(),
+                    "window":[thought_window.width(),thought_window.height()],
+                    "body":bounds(&body,thought_window.upcast_ref()),"minimum":body.downcast_ref::<gtk::ScrolledWindow>().unwrap().min_content_height()});
+                feature["head"] = bounds(button(chat.list.upcast_ref(), |b| b.has_css_class("thinking-head")).upcast_ref(),thought_window.upcast_ref());
+                feature["text_color"] = json!(crate::tokens::active("thinkingText"));
+                feature["background"] = json!(crate::tokens::active("cardBg"));
+                chat.thinking_start("high");
+                chat.thinking_delta(&"A reported reasoning line.\n".repeat(80));
+                glib::timeout_future(Duration::from_millis(700)).await;
+                let bodies: Vec<_> = descendants(chat.list.upcast_ref()).into_iter().filter(|w| w.has_css_class("thinking-body")).collect();
+                let scroll = bodies.last().unwrap().downcast_ref::<gtk::ScrolledWindow>().unwrap();
+                let adjustment = scroll.vadjustment();
+                feature["following"] = json!(adjustment.upper() - adjustment.page_size() - adjustment.value() < 1.0);
+                feature["bounded"] = json!(scroll.height() <= 120);
+                chat.expand_thinking();
+                glib::timeout_future(Duration::from_millis(400)).await;
+                feature["expanded_height"] = json!(scroll.height());
+                chat.thinking_end(&format!("**Checking thinking clamp behavior**\n\n{}", "A reported reasoning line.\n".repeat(80)));
+            } else if scenario == "shortcuts" {
+                super::hotkeys::show(&ui.window);
+                let dialog = window("Shortcuts");
+                dialog.set_size_request(390, 420);
+                dialog.set_default_size(390, 420);
+                glib::timeout_future(Duration::from_millis(650)).await;
+                let widgets = descendants(dialog.upcast_ref());
+                let scroll = widgets.iter().find_map(|w| w.downcast_ref::<gtk::ScrolledWindow>()).unwrap();
+                feature = json!({"width":dialog.width(),"height":dialog.height(),
+                    "scrolls":scroll.vadjustment().upper() > scroll.vadjustment().page_size(),
+                    "body":bounds(scroll.upcast_ref(),dialog.upcast_ref()),
+                    "close":bounds(button(dialog.upcast_ref(), |b| b.label().as_deref()==Some("Close")).upcast_ref(),dialog.upcast_ref())});
+                feature["rows"] = json!(widgets.iter().filter(|w| w.has_css_class("shortcut-row")).map(|row| {
+                    let key = row.first_child().unwrap();
+                    let desc = key.next_sibling().unwrap();
+                    json!({"key":bounds(&key,dialog.upcast_ref()),"description":bounds(&desc,dialog.upcast_ref())})
+                }).collect::<Vec<_>>());
+            } else if scenario == "smooth" {
+                ui.chat.clear();
+                ui.chat.set_smooth_streaming(true);
+                ui.chat.begin_assistant();
+                ui.chat.assistant_delta(0, "# Live heading\n\n**Formatted** body ".repeat(10).as_str());
+                glib::timeout_future(Duration::from_millis(120)).await;
+                let early = label_texts(ui.chat.list.upcast_ref());
+                glib::timeout_future(Duration::from_millis(900)).await;
+                let later = label_texts(ui.chat.list.upcast_ref());
+                ui.chat.assistant_text_end(0, "");
+                let final_labels = label_texts(ui.chat.list.upcast_ref());
+                feature = json!({"early_chars":early.join("").len(),"later_chars":later.join("").len(),
+                    "heading":descendants(ui.chat.list.upcast_ref()).iter().any(|w| w.has_css_class("md-h1")),
+                    "cursor_final":final_labels.iter().any(|text| text.contains('▍'))});
+                ui.chat.begin_assistant();
+                ui.chat.assistant_delta(0, "**Cancelled** reply");
+                ui.chat.turn_finish("STOPPED", "00:01", 0);
+                glib::timeout_future(Duration::from_millis(250)).await;
+                let labels = label_texts(ui.chat.list.upcast_ref());
+                feature["abort_flushed"] = json!(labels.iter().any(|text| text == "Cancelled reply")
+                    && !labels.iter().any(|text| text.contains('▍')));
+                let settings = gtk::Settings::default().unwrap();
+                settings.set_gtk_enable_animations(false);
+                ui.chat.set_smooth_streaming(true);
+                ui.chat.begin_assistant();
+                ui.chat.assistant_delta(0, "Reduced motion reveals the whole reply.");
+                glib::timeout_future(Duration::from_millis(120)).await;
+                feature["reduced_motion"] = json!(label_texts(ui.chat.list.upcast_ref()).iter()
+                    .any(|text| text.contains("Reduced motion reveals the whole reply.")));
+                ui.chat.assistant_text_end(0, "");
+                settings.set_gtk_enable_animations(true);
+            } else if matches!(scenario.as_str(), "live-stream" | "live-wait") {
                 ui.chat.clear();
                 ui.config.borrow_mut().wait_for_response = scenario == "live-wait";
                 ui.send(json!({"id":ui.id(),"type":"prompt","message":"Write 80 numbered short sentences about gardens. Use the word garden in each sentence. No introduction, no tools, no code."}));
@@ -165,7 +431,8 @@ pub(super) fn schedule(ui: &Rc<AppUi>) {
                     writing |= ui.state.borrow().phase.label() == "WRITING";
                     if running {
                         early |= descendants(ui.chat.list.upcast_ref()).iter().any(|w|
-                            w.has_css_class("assistant-text") && w.downcast_ref::<gtk::Label>().is_some_and(|l| !l.text().is_empty()));
+                            (w.has_css_class("md-p") || w.has_css_class("md-h1"))
+                            && w.downcast_ref::<gtk::Label>().is_some_and(|l| !l.text().is_empty()));
                     }
                     if saw_running && !running { break; }
                 }
@@ -493,6 +760,7 @@ pub(super) fn schedule(ui: &Rc<AppUi>) {
                 "code_foreground":crate::tokens::active("mdCodeBlock"),"card_background":crate::tokens::active("cardBg"),
                 "settings_visible":ui.header.settings.is_mapped(),
                 "horizontal_overflow":horizontal_overflow,
+                "rounded_nodes":rendered_rounding(ui.window.upcast_ref()),
                 "popovers":widgets.iter().filter(|widget| widget.is::<gtk::Popover>()).map(|widget| json!({"mapped":widget.is_mapped(),"visible":widget.is_visible(),"bounds":bounds(widget,root)})).collect::<Vec<_>>(),
                 "text":["Sub-agent JSON is parsed into the rail, not hidden in the composer."],
             });
@@ -548,6 +816,48 @@ fn allocate_window(window: &adw::ApplicationWindow) {
 fn border_widths(widget: &gtk::Widget) -> Value {
     let border = widget.style_context().border();
     json!([border.top(), border.right(), border.bottom(), border.left()])
+}
+
+fn rendered_rounding(window: &gtk::Window) -> Option<usize> {
+    window.queue_allocate();
+    window.allocate(window.width(), window.height(), -1, None);
+    let child = window.downcast_ref::<adw::ApplicationWindow>()
+        .and_then(|window| window.content()).or_else(|| window.child())?;
+    let snapshot = gtk::Snapshot::new();
+    gtk::WidgetPaintable::new(Some(&child)).snapshot(&snapshot, child.width() as f64, child.height() as f64);
+    snapshot.to_node().or_else(|| {
+        let snapshot = gtk::Snapshot::new();
+        child.parent()?.snapshot_child(&child, &snapshot);
+        snapshot.to_node()
+    }).map(|node| rounded_nodes(&node))
+}
+
+fn rounded_nodes(node: &gtk::gsk::RenderNode) -> usize {
+    use gtk::gsk;
+    if let Some(node) = node.downcast_ref::<gsk::ContainerNode>() {
+        return (0..node.n_children()).map(|i| rounded_nodes(&node.child(i))).sum();
+    }
+    if let Some(node) = node.downcast_ref::<gsk::RoundedClipNode>() {
+        return usize::from(!node.clip().is_rectilinear()) + rounded_nodes(&node.child());
+    }
+    if let Some(node) = node.downcast_ref::<gsk::BorderNode>() {
+        return usize::from(!node.outline().is_rectilinear());
+    }
+    if let Some(node) = node.downcast_ref::<gsk::OutsetShadowNode>() {
+        return usize::from(!node.outline().is_rectilinear());
+    }
+    if let Some(node) = node.downcast_ref::<gsk::InsetShadowNode>() {
+        return usize::from(!node.outline().is_rectilinear());
+    }
+    macro_rules! child {
+        ($($kind:ty),*) => { $(if let Some(node) = node.downcast_ref::<$kind>() { return rounded_nodes(&node.child()); })* };
+    }
+    child!(gsk::TransformNode, gsk::ClipNode, gsk::OpacityNode, gsk::ShadowNode,
+        gsk::ColorMatrixNode, gsk::BlurNode, gsk::DebugNode, gsk::RepeatNode);
+    if let Some(node) = node.downcast_ref::<gsk::CrossFadeNode>() {
+        return rounded_nodes(&node.start_child()) + rounded_nodes(&node.end_child());
+    }
+    0
 }
 
 fn window(title: &str) -> gtk::Window {

@@ -394,6 +394,9 @@ impl Theme {
     }
 
     pub fn set_preferences(&self, preferences: ThemePreferences) {
+        let layers = if preferences != self.inner.preferences.get() {
+            crate::theme_transition::capture()
+        } else { Vec::new() };
         self.inner.mode.set(preferences.mode);
         self.inner.preferences.set(preferences);
         if self.inner.persist.get() {
@@ -402,6 +405,7 @@ impl Theme {
             }
         }
         self.apply();
+        crate::theme_transition::fade(layers);
     }
 
     pub fn tooltip(&self) -> String {
@@ -540,7 +544,9 @@ impl Theme {
                     .system_dark
                     .set(settings.is_gtk_application_prefer_dark_theme());
                 if inner.mode.get() == ThemeMode::System {
+                    let layers = crate::theme_transition::capture();
                     Theme { inner }.apply();
+                    crate::theme_transition::fade(layers);
                 }
             },
         );

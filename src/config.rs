@@ -330,6 +330,9 @@ pub struct Config {
     pub view: ViewMode,
     pub session_tabs: bool,
     pub wait_for_response: bool,
+    pub smooth_streaming: bool,
+    pub hidden_models: String,
+    pub default_model: String,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -395,6 +398,9 @@ impl Default for Config {
             view: ViewMode::Code,
             session_tabs: false,
             wait_for_response: false,
+            smooth_streaming: false,
+            hidden_models: String::new(),
+            default_model: String::new(),
             window_width: 1280,
             window_height: 840,
             window_maximized: false,
@@ -421,6 +427,19 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn model_visible(&self, provider: &str, id: &str) -> bool {
+        let key = format!("{provider}/{id}");
+        !self.hidden_models.split(',').any(|hidden| hidden == key)
+    }
+
+    pub fn model_in_cycle(&self, provider: &str, id: &str) -> bool {
+        if !self.model_visible(provider, id) { return false; }
+        if self.models.trim().is_empty() { return true; }
+        let key = format!("{provider}/{id}");
+        self.models.split(',').map(str::trim).filter(|pattern| !pattern.is_empty())
+            .any(|pattern| model_glob(pattern, &key) || model_glob(pattern, id))
+    }
+
     pub fn load() -> Self {
         let mut config = match config_path() {
             Some(path) => Self::load_from(&path),
@@ -636,6 +655,11 @@ impl Config {
                 "wait_for_response" if ui || section.is_empty() => {
                     if let Some(parsed) = parse_bool(&value()) { self.wait_for_response = parsed; }
                 }
+                "smooth_streaming" if ui || section.is_empty() => {
+                    if let Some(parsed) = parse_bool(&value()) { self.smooth_streaming = parsed; }
+                }
+                "hidden_models" if ui || section.is_empty() => self.hidden_models = value(),
+                "default_model" if ui || section.is_empty() => self.default_model = value(),
                 "theme" | "light_theme" | "dark_theme" => {} // Owned by theme.rs.
                 "session_tabs" if ui || section.is_empty() => {
                     if let Some(parsed) = parse_bool(&value()) { self.session_tabs = parsed; }
@@ -849,7 +873,10 @@ impl Config {
         push_value(&mut args, "--session-dir", &self.session_dir);
         push_value(&mut args, "--name", &self.name);
 
-        push_value(&mut args, "--model", &self.model);
+        let resuming = self.session_path.is_some()
+            || (self.start_last && self.session_override.is_none() && self.launch_session_id.is_none());
+        let model = if !self.model.is_empty() || resuming { &self.model } else { &self.default_model };
+        push_value(&mut args, "--model", model);
         push_value(&mut args, "--models", &self.models);
         push_value(&mut args, "--provider", &self.provider);
         if self.thinking != Thinking::Unset {
@@ -1019,6 +1046,9 @@ obtain with a tool."
             ("ui", "view", self.view.as_str().to_string()),
             ("ui", "session_tabs", bool_str(self.session_tabs)),
             ("ui", "wait_for_response", bool_str(self.wait_for_response)),
+            ("ui", "smooth_streaming", bool_str(self.smooth_streaming)),
+            ("ui", "hidden_models", self.hidden_models.clone()),
+            ("ui", "default_model", self.default_model.clone()),
             ("ui", "window_width", self.window_width.to_string()),
             ("ui", "window_height", self.window_height.to_string()),
             ("ui", "window_maximized", bool_str(self.window_maximized)),
@@ -1070,9 +1100,66 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+fn model_glob(pattern: &str, value: &str) -> bool {
+    let pattern: Vec<_> = pattern.chars().collect();
+    let value: Vec<_> = value.chars().collect();
+    let (mut p, mut v) = (0, 0);
+    let mut star = None;
+    let mut retry = 0;
+    while v < value.len() {
+        if p < pattern.len() && pattern[p] != '*' && (pattern[p] == '?' || pattern[p] == value[v]) {
+            p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            retry = v;
+        } else if let Some(index) = star {
+            retry += 1;
+            v = retry;
+            p = index + 1;
+        } else { return false; }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1; }
+    p == pattern.len()
+}
+
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn streaming_and_model_preferences_round_trip_without_reconnect() {
+        let mut config = Config::default();
+        config.merge("[ui]\nsmooth_streaming=true\nhidden_models=openai/gpt-a,test/hidden\ndefault_model=test/chosen\n");
+        let mut loaded = Config::default();
+        loaded.merge(&render_preserving("", &config.known_entries()));
+        assert!(loaded.smooth_streaming);
+        assert!(!loaded.model_visible("openai", "gpt-a"));
+        assert!(loaded.model_visible("other", "gpt-a"));
+        assert!(loaded.model_visible("openai", "gpt-ab"));
+        assert_eq!(loaded.default_model, "test/chosen");
+        assert!(!Config::default().needs_reconnect(&loaded));
+        assert!(loaded.args().windows(2).any(|args| args == ["--model", "test/chosen"]));
+        let resumed = loaded.for_session(Some("/fixture/old.jsonl"), None);
+        assert!(!resumed.args().iter().any(|arg| arg == "--model"));
+        let fresh = loaded.for_session(None, Some("fresh"));
+        assert!(fresh.args().windows(2).any(|args| args == ["--model", "test/chosen"]));
+        loaded.model = "explicit/model".into();
+        assert!(loaded.args().windows(2).any(|args| args == ["--model", "explicit/model"]));
+    }
+
+    #[test]
+    fn hiding_models_preserves_the_keyboard_cycle_scope() {
+        let mut config = Config::default();
+        config.models = "anthropic/*, *sonnet*, 漢?".into();
+        config.hidden_models = "anthropic/hidden".into();
+        assert!(config.model_in_cycle("anthropic", "visible"));
+        assert!(config.model_in_cycle("test", "sonnet-next"));
+        assert!(config.model_in_cycle("test", "漢字"));
+        assert!(!config.model_in_cycle("test", "other"));
+        assert!(!config.model_in_cycle("anthropic", "hidden"));
+    }
 
     #[test]
     fn streaming_geometry_and_two_family_overrides_survive_a_save() {

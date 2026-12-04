@@ -112,6 +112,7 @@ pub struct AppUi {
     pub rpc: RefCell<RpcHandle>,
     active_key: RefCell<SlotKey>,
     pool: RefCell<HashMap<String, (SlotKey, RpcHandle)>>,
+    queue_pumps: RefCell<HashMap<usize, (SlotKey, crate::queued::Pump)>>,
     background_requests: RefCell<HashMap<String, Vec<Value>>>,
     activity: RefCell<HashMap<String, SessionActivity>>,
     pub theme: Theme,
@@ -233,6 +234,7 @@ impl AppUi {
         let chat = ChatView::new(&theme);
         chat.set_show_timestamps(config.timestamps);
         chat.set_auto_scroll(config.auto_scroll);
+        chat.set_smooth_streaming(config.smooth_streaming && !config.wait_for_response);
         chat.set_chat_width(config.chat_width);
         chat.set_cards_expanded(config.cards_expanded);
         chat.set_ai_images(config.ai_images);
@@ -588,6 +590,7 @@ impl AppUi {
             rpc: RefCell::new(rpc),
             active_key: RefCell::new(active_key),
             pool: RefCell::new(HashMap::new()),
+            queue_pumps: RefCell::new(HashMap::new()),
             background_requests: RefCell::new(HashMap::new()),
             activity: RefCell::new(HashMap::new()),
             theme,
@@ -718,7 +721,21 @@ impl AppUi {
     }
 
     fn send(&self, value: Value) {
+        let key = self.active_key.borrow().clone();
+        self.queue_pumps.borrow_mut().entry(Rc::as_ptr(&key) as usize)
+            .or_insert_with(|| (key, crate::queued::Pump::default())).1.outgoing(&value);
         self.rpc.borrow().send(value);
+    }
+
+    fn queue_has_work(&self, key: &SlotKey) -> bool {
+        self.queue_pumps.borrow().get(&(Rc::as_ptr(key) as usize))
+            .is_some_and(|(_, pump)| pump.has_work())
+    }
+
+    fn local_queue_count(&self) -> usize {
+        let key = self.active_key.borrow().clone();
+        self.queue_pumps.borrow().get(&(Rc::as_ptr(&key) as usize))
+            .map_or(0, |(_, pump)| pump.local_count())
     }
 
     fn wire(self: &Rc<Self>) {
@@ -2820,7 +2837,7 @@ impl AppUi {
             self.spawn_slot(new_id.clone(), None, Some(new_id.clone()));
         let old_handle = self.rpc.replace(new_handle);
         *self.active_key.borrow_mut() = new_key;
-        if was_running {
+        if was_running || self.queue_has_work(&old_key) {
             let old_key_value = old_key.borrow().clone();
             self.pool
                 .borrow_mut()
@@ -3040,7 +3057,7 @@ impl AppUi {
         let old_key = self.active_key.borrow().clone();
         let old_handle = self.rpc.replace(handle);
         *self.active_key.borrow_mut() = slot_key;
-        if was_running {
+        if was_running || self.queue_has_work(&old_key) {
             let old_key_value = old_key.borrow().clone();
             self.pool
                 .borrow_mut()
@@ -3697,7 +3714,18 @@ impl AppUi {
     }
 
     fn cycle_model(self: &Rc<Self>) {
-        self.send(json!({"id": self.id(), "type": "cycle_model"}));
+        if self.config.borrow().hidden_models.is_empty() {
+            self.send(json!({"id": self.id(), "type": "cycle_model"}));
+            return;
+        }
+        let next = {
+            let state = self.state.borrow();
+            let config = self.config.borrow();
+            let models: Vec<_> = state.models.iter().filter(|model| config.model_in_cycle(&model.provider, &model.id)).collect();
+            let index = models.iter().position(|model| model.provider == state.model_provider && model.id == state.model_id);
+            models.get(index.map_or(0, |i| (i + 1) % models.len().max(1))).map(|model| (*model).clone())
+        };
+        if let Some(model) = next { self.set_model(model.provider, model.id, model.name); }
     }
 
     fn set_permission(self: &Rc<Self>, permission: crate::state::Permission) {
@@ -4114,6 +4142,7 @@ impl AppUi {
         self.theme.set_font(config.font);
         self.chat.set_show_timestamps(config.timestamps);
         self.chat.set_auto_scroll(config.auto_scroll);
+        self.chat.set_smooth_streaming(config.smooth_streaming && !config.wait_for_response);
         self.chat.set_chat_width(config.chat_width);
         self.chat.set_cards_expanded(config.cards_expanded);
         self.chat.set_ai_images(config.ai_images);
@@ -4463,14 +4492,77 @@ impl AppUi {
 
     fn on_session_event(self: &Rc<Self>, key: &SlotKey, event: RpcEvent) {
         let active = self.active_key.borrow().clone();
-        if Rc::ptr_eq(key, &active) {
-            self.on_event(event);
-        } else {
-            self.on_background_event(key, event);
+        let foreground = Rc::ptr_eq(key, &active);
+        let previous_count = self.state.borrow().pending_messages;
+        let handle = if foreground { Some(self.rpc.borrow().clone()) }
+            else { self.pool.borrow().values().find(|(slot, _)| Rc::ptr_eq(slot, key)).map(|(_, handle)| handle.clone()) };
+        let token = Rc::as_ptr(key) as usize;
+        let failed_resume = matches!(&event, RpcEvent::Record(record)
+            if record["id"].as_str().is_some_and(|id| id.starts_with("desktop-queue-prompt-"))
+                && record["success"] == false);
+        let (effect, count) = {
+            let mut pumps = self.queue_pumps.borrow_mut();
+            let (_, pump) = pumps.entry(token).or_insert_with(|| (key.clone(), crate::queued::Pump::default()));
+            let effect = if let RpcEvent::Record(record) = &event { pump.record(record) }
+                else { crate::queued::Effect::default() };
+            (effect, pump.count())
+        };
+        if !effect.intercept {
+            if foreground { self.on_event(event); }
+            else { self.on_background_event(key, event); }
+        }
+        if !effect.restored.is_empty() {
+            let restored = effect.restored.join("\n");
+            if foreground {
+                let current = self.composer.text();
+                self.composer.set_text(&if current.is_empty() { restored } else { format!("{restored}\n{current}") });
+            } else {
+                self.drafts.borrow_mut().entry(key.borrow().clone()).or_default().push_str(&format!("{restored}\n"));
+            }
+        }
+        if !foreground && failed_resume {
+            if let Some(activity) = self.activity.borrow_mut().get_mut(&key.borrow().clone()) {
+                activity.running = false;
+                activity.phase = "ERROR".into();
+                activity.waiting = true;
+                activity.unread = true;
+            }
+            self.refresh_sidebar();
+            self.refresh_header();
+        }
+        for command in effect.commands {
+            if command["type"] == "prompt" {
+                if foreground {
+                    let mut state = self.state.borrow_mut();
+                    state.reset_turn();
+                    state.running = true;
+                    drop(state);
+                    self.composer.set_running(true);
+                    self.refresh_turn();
+                } else if let Some(activity) = self.activity.borrow_mut().get_mut(&key.borrow().clone()) {
+                    activity.running = true;
+                    activity.phase = "SENT".into();
+                    activity.started = Some(Instant::now());
+                }
+            }
+            if let Some(handle) = &handle { handle.send(command); }
+        }
+        if foreground && (previous_count != count || self.state.borrow().pending_messages != count) {
+            self.state.borrow_mut().pending_messages = count;
+            self.composer.set_queue(count);
+            self.refresh_status();
+        }
+        if !foreground && !self.queue_has_work(key) {
+            let idle = self.activity.borrow().get(&key.borrow().clone()).is_some_and(|activity| !activity.running);
+            if idle {
+                self.pool.borrow_mut().retain(|_, (slot, _)| !Rc::ptr_eq(slot, key));
+                self.queue_pumps.borrow_mut().remove(&token);
+            }
         }
     }
 
     fn on_background_event(self: &Rc<Self>, key: &SlotKey, event: RpcEvent) {
+        let queued_work = self.queue_has_work(key);
         let key = key.borrow().clone();
         match event {
             RpcEvent::Conn(connection) => {
@@ -4537,7 +4629,7 @@ impl AppUi {
                             activity.waiting = false;
                             activity.started = None;
                         }
-                        self.pool.borrow_mut().remove(&key);
+                        if !queued_work { self.pool.borrow_mut().remove(&key); }
                         changed = true;
                     }
                     "extension_ui_request" => {
@@ -4701,8 +4793,9 @@ impl AppUi {
                 self.refresh_status();
                 self.refresh_sidebar();
                 self.notify_settle(aborted);
-                self.loop_after_settle();
+                if !self.queue_has_work(&self.active_key.borrow()) { self.loop_after_settle(); }
             }
+            "agent_end" => self.ask_state(),
             "message_start" => {
                 if role_of(record.get("message")) == Some("assistant") {
                     self.chat.begin_assistant();
@@ -5259,7 +5352,7 @@ impl AppUi {
                         state.thinking_level = level.to_string();
                     }
                     if let Some(pending) = pending_count(data) {
-                        state.pending_messages = pending;
+                        state.pending_messages = pending + self.local_queue_count();
                     }
                     state.state_synced = true;
                     if let Some(streaming) = data
@@ -5634,17 +5727,9 @@ impl AppUi {
                 }
             }
             "abort" => {
-                {
-                    let mut state = self.state.borrow_mut();
-                    if let Some(start) = state.run_started.take() {
-                        state.run_elapsed = start.elapsed();
-                    }
-                    state.running = false;
-                    state.pending_messages = 0;
-                }
-                self.composer.set_running(false);
-                self.composer.set_queue(0);
-                self.refresh_status();
+                // agent_settled owns the boundary. Its queue recovery may have
+                // already started a new turn before this abort acknowledgement.
+                self.ask_state();
             }
             "bash" => self.finish_bash(Some(data)),
             "prompt" | "steer" | "follow_up" => {
@@ -5904,8 +5989,9 @@ impl AppUi {
             None => format!("pi — {name}"),
         };
         self.window.set_title(Some(&title));
-        self.header
-            .set_menu(&state.models, &state.model_provider, &state.model_id);
+        let config = self.config.borrow();
+        let visible: Vec<_> = state.models.iter().filter(|model| config.model_visible(&model.provider, &model.id)).cloned().collect();
+        self.header.set_menu(&visible, &state.model_provider, &state.model_id);
         self.composer
             .set_thinking_levels(&state.thinking_levels, &state.thinking_level);
     }

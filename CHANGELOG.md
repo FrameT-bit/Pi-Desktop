@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.8.1
+
+- Thought cards expand and collapse from their header or preview, retain their
+  state on view refresh, and reserve enough height when expanded. Text selection,
+  double-click word selection and scrolling do not toggle the card.
+- Provider model lists reserve five complete rows before scrolling, rather than
+  collapsing inside the settings page. Smooth streaming now accelerates with
+  quadratic ease-in for both replies and thoughts.
+- Queued messages resume automatically, in order, after completion or Stop,
+  including background sessions. Late abort replies no longer reset the next
+  turn. Escape/queue clear still explicitly cancel and restore pending text.
+- Provider-local model dropdowns with saved show/hide checkboxes; hidden models
+  are excluded from both the model picker and keyboard cycling.
+- Searchable Default Model selector for new sessions, without replacing the
+  model of resumed sessions.
+- Optional smooth streaming below Prefer waiting for responses; Markdown renders
+  during streaming, with completed blocks reused instead of rebuilding history.
+- Square native controls, thumbnails and popup surfaces. Pointer focus no longer
+  adds nested outlines; keyboard focus remains visible.
+- Content-sized thought cards with viewport-bounded expansion and smooth
+  follow-scrolling. Provider-reported summary headings replace the generic title;
+  completed cards retain “Thought on” and the last reported heading.
+- Scrollable, resizable keyboard shortcuts window and an 800 ms appearance fade,
+  respecting the desktop's reduced-animation setting.
+- Offline regression coverage for 10,000-message histories, paging, live Markdown,
+  Unicode reasoning, smooth streaming and constrained dialog sizes.
+- Physical pointer and keyboard regression tests for thought-card toggling,
+  text selection and resizing at 390 and 1280 px, isolated from the host desktop.
+- AppImage bundles a matching Fontconfig/HarfBuzz/FreeType stack and preserves an
+  explicitly selected display backend.
+
 ## 1.8.0 — Stage Fright
 
 ### Added

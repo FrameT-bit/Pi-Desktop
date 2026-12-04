@@ -171,7 +171,7 @@ pub fn show(
             "CONNECTION" => connection_page(&config, &mut form),
             "MODEL" => model_page(&config, &mut form, &aux_models),
             "PERSONALIZATION" => personalization_page(&config, &mut form),
-            "PROVIDERS" => providers::page(),
+            "PROVIDERS" => providers::page(&config, &mut form),
             "MCP" => mcp::page(&window, &config.bin),
             "MEMORY" => memory::page(&config, &aux_models),
             "CONNECTIONS" => connections_page.clone(),
@@ -500,7 +500,7 @@ fn tab_desc(name: &str) -> &'static str {
         "CONNECTION" => "Where Pi runs and which session to open. Advanced options are below.",
         "PERSONALIZATION" => "Theme, typeface and font size for the app.",
         "MODEL" => "Model, provider and reasoning; scope and tools are under Advanced.",
-        "PROVIDERS" => "Connect a provider, inspect the models and choose the default without editing JSON.",
+        "PROVIDERS" => "Expand a provider to choose which models appear in the selector. Set Default Model in the Model tab.",
         "MCP" => "Global MCP servers; the list comes from Pi itself.",
         "CONNECTIONS" => "Search providers used by the web access extension.",
         "MEMORY" => "Facts and preferences that pi-memory injects into the prompt.",
@@ -697,6 +697,9 @@ fn collect(form: &Form, before: &Config) -> Result<Config, String> {
     config.font = FontChoice::from_index(form.index("font"));
     config.session_tabs = form.boolean("session_tabs");
     config.wait_for_response = form.boolean("wait_for_response");
+    config.smooth_streaming = form.boolean("smooth_streaming");
+    config.hidden_models = form.text("hidden_models");
+    config.default_model = form.text("default_model");
     config.show_costs = form.boolean("show_costs");
     config.cards_expanded = form.boolean("cards_expanded");
     config.ai_images = form.boolean("ai_images");

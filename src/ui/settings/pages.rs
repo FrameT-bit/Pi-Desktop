@@ -164,9 +164,43 @@ pub fn main_model(config: &Config, form: &mut Form, aux_models: &[ModelItem]) ->
 
     let model = text_entry(&config.model, 300);
     push_text(form, "model", model.clone());
+    let mut values = vec![String::new()];
+    let mut labels = vec!["Pi default".to_string()];
+    for item in aux_models {
+        let value = format!("{}/{}", item.provider, item.id);
+        if !values.contains(&value) {
+            labels.push(format!("{} · {}", item.name, value));
+            values.push(value);
+        }
+    }
+    if !config.default_model.is_empty() && !values.contains(&config.default_model) {
+        labels.push(config.default_model.clone());
+        values.push(config.default_model.clone());
+    }
+    let selected = values.iter().position(|value| value == &config.default_model).unwrap_or(0);
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let picker = gtk::DropDown::new(Some(gtk::StringList::new(&refs)), gtk::Expression::NONE);
+    picker.add_css_class("settings-dropdown");
+    picker.add_css_class("default-model-picker");
+    picker.set_enable_search(true);
+    picker.set_selected(selected as u32);
+    picker.set_hexpand(true);
+    let default = text_entry(&config.default_model, 0);
+    push_text(form, "default_model", default.clone());
+    let model_c = default;
+    picker.connect_selected_notify(move |picker| {
+        if let Some(value) = values.get(picker.selected() as usize) {
+            model_c.set_text(value);
+        }
+    });
     rows.append(&row(
-        "model",
-        "accepts provider/id:thinking; empty = Pi decides",
+        "Default Model",
+        "Every new session starts with this model. Existing sessions keep their model.",
+        &picker,
+    ));
+    rows.append(&row(
+        "model override",
+        "Advanced: overrides Default Model, including when resuming a session",
         &model,
     ));
 
@@ -689,6 +723,16 @@ pub fn interface(config: &Config, form: &mut Form) -> gtk::Box {
         push_switch(form, key, switch.clone());
         rows.append(&row(label, desc, &switch));
     }
+
+    let smooth = toggle(config.smooth_streaming);
+    push_switch(form, "smooth_streaming", smooth.clone());
+    let smooth_row = row("Smooth streaming", "Buffer a few tokens and reveal them at a steady pace.", &smooth);
+    smooth_row.set_visible(!config.wait_for_response);
+    if let Some(super::Control::Switch(wait)) = form.controls.get("wait_for_response") {
+        let smooth_row = smooth_row.clone();
+        wait.connect_active_notify(move |wait| smooth_row.set_visible(!wait.is_active()));
+    }
+    rows.append(&smooth_row);
 
     let width = text_entry(&config.chat_width.to_string(), 120);
     push_text(form, "chat_width", width.clone());

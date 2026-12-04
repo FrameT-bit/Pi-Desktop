@@ -87,7 +87,7 @@ def check_inline_plan(state, labels=("Execute", "Stay in plan", "Refine")):
 
 
 def run(name, scenario, theme):
-    for suffix in (".json", ".json.live", ".rpc.jsonl", ".png", ".log"):
+    for suffix in (".json", ".json.live", ".rpc.jsonl", ".png", ".png.expanded.png", ".png.collapsed.png", ".log"):
         (OUTPUT / f"{name}{suffix}").unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="pi-ui-", dir=TEMP_ROOT) as directory:
         home = Path(directory)
@@ -156,6 +156,12 @@ font_scale={FONT_SCALE}
                        PI_DESKTOP_SNAPSHOT_DELAY="65", PI_DESKTOP_SNAPSHOT_ON_REPORT="1")
         if scenario in ("git-workbench", "git-history", "git-390", "git-ux", "git-clean") or scenario.startswith("plan-"):
             env.update(PI_DESKTOP_SNAPSHOT_DELAY="25", PI_DESKTOP_SNAPSHOT_ON_REPORT="1")
+        if scenario in ("long-session", "smooth", "shortcuts", "model-preferences", "theme-fade") or scenario.startswith(("thought-layout", "thought-clicks-", "queue-", "provider-list-")):
+            env.update(PI_DESKTOP_SNAPSHOT_DELAY="60", PI_DESKTOP_SNAPSHOT_ON_REPORT="1")
+        if scenario.startswith("thought-clicks-"):
+            env.update(PI_DESKTOP_SNAPSHOT_DELAY="180", PI_DESKTOP_SNAPSHOT_TARGET="dialog")
+        if scenario in ("shortcuts", "thought-layout-390") or scenario.startswith("provider-list-"):
+            env["PI_DESKTOP_SNAPSHOT_TARGET"] = "dialog"
         if scenario == "git-repository":
             env.update(PI_DESKTOP_SNAPSHOT_DELAY="25", PI_DESKTOP_SNAPSHOT_ON_REPORT="1",
                        PI_DESKTOP_QA_PICK_REPOSITORY=str(external / "folder with spaces"))
@@ -182,7 +188,8 @@ font_scale={FONT_SCALE}
             return
         try:
             result = subprocess.run([binary], cwd=ROOT, env=env,
-                                    capture_output=True, text=True, timeout=90 if live else 40)
+                                    capture_output=True, text=True,
+                                    timeout=210 if scenario.startswith("thought-clicks-") else (90 if live else 40))
         except subprocess.TimeoutExpired as error:
             stderr = error.stderr or b""
             (OUTPUT / f"{name}.log").write_text(stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr)
@@ -193,7 +200,104 @@ font_scale={FONT_SCALE}
         assert "CRITICAL" not in result.stderr, result.stderr
         report = json.loads((OUTPUT / f"{name}.json").read_text())
         feature = report["feature"]
-        if scenario in ("stream", "thinking", "wait", "live-stream", "live-wait"):
+        if scenario.startswith("thought-clicks-"):
+            assert feature["physical_pointer"] and len(feature["cases"]) == 12, feature
+            for case in feature["cases"]:
+                for key in ("opened", "closed", "persisted", "live_preserved", "finish_preserved",
+                            "body_closed", "body_reopens", "resized",
+                            "selected", "double_selected", "scroll_preserved", "repeated", "rapid", "keyboard"):
+                    assert case[key], (key, case)
+                if case["long"]:
+                    assert case["opened_height"] > case["before"] + 32, case
+                    assert case["closed_height"] < case["opened_height"] - 32, case
+                assert case["opened_height"] <= 720 * 3 // 5 + 16, case
+        elif scenario.startswith("provider-list-"):
+            assert feature["width"] == (390 if scenario.endswith("390") else 1280), feature
+            assert feature["actual_height"] >= feature["requested_height"], feature
+            assert len(feature["rows"]) == feature["count"], feature
+            assert feature["checkbox"][2] >= 44 and feature["checkbox"][3] >= 44, feature
+            assert contrast(feature["foreground"], feature["background"]) >= 4.5, feature
+            assert contrast(feature["muted"], feature["background"]) >= 4.5, feature
+            for x, y, w, h in feature["rows"][:5]:
+                assert y >= 0 and y + h <= feature["viewport"] + 1, feature
+                assert x >= 0 and x + w <= feature["width"], feature
+            if feature["count"] > 5:
+                assert feature["scrolling"] and feature["rows"][5][1] >= feature["viewport"] - 1, feature
+                assert feature["last"][1] >= 0 and sum(feature["last"][1::2]) <= feature["viewport"] + 1, feature
+            else:
+                assert not feature["scrolling"], feature
+        elif scenario.startswith("queue-"):
+            assert not feature["running"] and feature["pending"] == 0, feature
+            requests = [json.loads(line) for line in (OUTPUT / f"{name}.rpc.jsonl").read_text().splitlines()]
+            prompted = [r["message"] for r in requests if r.get("type") == "prompt" and r.get("message", "").startswith("fixture-queue-")]
+            done = [r for r in requests if r.get("type") == "fixture_queue_done"]
+            expected = ["fixture-queue-one"] if scenario == "queue-idle" else ["fixture-queue-hold"]
+            if scenario not in ("queue-idle", "queue-clear"):
+                expected += ["fixture-queue-one", "fixture-queue-two"]
+            assert prompted == expected, requests
+            assert [r["message"] for r in done] == expected, done
+            if scenario == "queue-clear":
+                assert not feature["one"] and not feature["two"], feature
+                assert "fixture-queue-one" in feature["restored"] and "fixture-queue-two" in feature["restored"], feature
+            elif scenario == "queue-background":
+                assert not feature["one"] and not feature["two"] and feature["pool"] == 0, feature
+                assert all(r["session"] != feature["session"] for r in done), (done, feature)
+            else:
+                assert feature["one"] and (feature["two"] or scenario == "queue-idle"), feature
+            if scenario == "queue-stop":
+                assert done[0]["aborted"] and not done[1]["aborted"] and not done[2]["aborted"], done
+                assert feature["running_after_abort_ack"], feature
+        elif scenario == "model-preferences":
+            assert feature["collapsed"] and feature["checkboxes"] == 9 and feature["five_rows"], feature
+            assert feature["hidden"] and feature["other_visible"], feature
+            assert feature["default"] == feature["saved_default"] == "test/fixture-cheap", feature
+            assert feature["saved_hidden"] == "test/fixture-cheap", feature
+            assert feature["started_model"] == "test/fixture-cheap", feature
+            assert feature["rounded_settings"] == 0, feature
+            assert "--model" in feature["new_args"] and "--model" not in feature["resume_args"], feature
+            for key in ("checkbox_bounds", "picker_bounds"):
+                assert feature[key][2] >= 44 and feature[key][3] >= 44, feature
+        elif scenario == "theme-fade":
+            assert 0 < feature["later"] < feature["early"] < 1, feature
+            assert feature["cleaned"] and feature["reduced"], feature
+        elif scenario == "long-session":
+            assert feature["messages"] == 10000 and feature["initial_start"] == 9980, feature
+            assert feature["initial_widgets"] <= 40 and feature["paged_start"] == 9780, feature
+            assert feature["retained"][0] <= 64 and feature["retained"][1] <= 128, feature
+            assert feature["live_heading"] and feature["final_count"] == 10001, feature
+            assert feature["reloaded_start"] == 9980, feature
+            assert 0 < feature["unicode_tool_bytes"] <= 400004, feature
+            assert feature["thought_title"] == "Thought on Checking thinking clamp behavior", feature
+        elif scenario.startswith("thought-layout"):
+            assert feature["first"] == "Creating temporary proof script", feature
+            assert feature["second"] == "Checking thinking clamp behavior", feature
+            assert feature["final"] == "Thought on Checking thinking clamp behavior", feature
+            assert 0 <= feature["minimum"] <= feature["body"][3] and 0 < feature["body"][3] < 100, feature
+            assert feature["following"] and feature["bounded"], feature
+            assert feature["expanded_height"] <= min(360, feature["window"][1] * 3 // 5) + 16, feature
+            assert feature["head"][2] >= 44 and feature["head"][3] >= 44, feature
+            assert contrast(feature["text_color"], feature["background"]) >= 4.5, feature
+            x, y, w, h = feature["body"]
+            assert x >= 0 and y >= 0 and x + w <= feature["window"][0] and y + h <= feature["window"][1], feature
+            if scenario.endswith("390"):
+                assert feature["window"][0] == 390, feature
+        elif scenario == "shortcuts":
+            assert feature["width"] == 390 and feature["height"] == 420 and feature["scrolls"], feature
+            for key in ("body", "close"):
+                x, y, w, h = feature[key]
+                assert x >= 0 and y >= 0 and x + w <= 390 and y + h <= 420, feature
+            assert feature["rows"], feature
+            for row in feature["rows"]:
+                key, desc = row["key"], row["description"]
+                assert key[1] + key[3] <= desc[1], row
+                assert key[0] >= 0 and key[0] + key[2] <= 390, row
+                assert desc[0] >= 0 and desc[0] + desc[2] <= 390, row
+        elif scenario == "smooth":
+            assert 0 < feature["early_chars"] < feature["later_chars"], feature
+            assert feature["heading"] and not feature["cursor_final"], feature
+            assert feature["abort_flushed"], feature
+            assert feature["reduced_motion"], feature
+        elif scenario in ("stream", "thinking", "wait", "live-stream", "live-wait"):
             assert feature["early"] == (scenario not in ("wait", "live-wait")), feature
             assert feature["running_early"] and not feature["running_final"], feature
             assert feature["final"] and not feature["cursor_final"], feature
@@ -333,6 +437,7 @@ font_scale={FONT_SCALE}
         assert report["tabs_visible"] == (scenario == "tabs")
         assert report["settings_visible"]
         assert not report["horizontal_overflow"], report
+        assert report["rounded_nodes"] == 0, report
         assert all(border == [0, 0, 0, 0] for border in report["header_borders"]), report["header_borders"]
         assert report["header_outer_border"] == [1, 1, 1, 1], report["header_outer_border"]
         for icon in report["header_icons"]:
@@ -384,7 +489,8 @@ if __name__ == "__main__":
     TEMP_ROOT = args.temp_root
     FONT_SCALE = args.font_scale
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
+    if not os.environ.get("PI_DESKTOP_QA_BIN"):
+        subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
     cases = [
         ("code-dark-1280", "code", "midnight-fudge"),
         ("code-light-1280", "code", "oat-milk"),
@@ -420,12 +526,31 @@ if __name__ == "__main__":
         ("status", "status", "midnight-fudge"),
         ("geometry", "geometry", "midnight-fudge"),
         ("tools", "tools", "midnight-fudge"),
+        ("long-session", "long-session", "midnight-fudge"),
+        ("thought-layout-1280", "thought-layout", "midnight-fudge"),
+        ("thought-layout-390", "thought-layout-390", "midnight-fudge"),
+        ("thought-clicks-390", "thought-clicks-390", "midnight-fudge"),
+        ("thought-clicks-1280", "thought-clicks-1280", "midnight-fudge"),
+        ("smooth", "smooth", "midnight-fudge"),
+        ("shortcuts", "shortcuts", "midnight-fudge"),
+        ("model-preferences", "model-preferences", "midnight-fudge"),
+        ("provider-list-390", "provider-list-390", "midnight-fudge"),
+        ("provider-list-1280", "provider-list-1280", "midnight-fudge"),
+        ("provider-list-short", "provider-list-short", "midnight-fudge"),
+        ("theme-fade", "theme-fade", "midnight-fudge"),
+        ("queue-finish", "queue-finish", "midnight-fudge"),
+        ("queue-stop", "queue-stop", "midnight-fudge"),
+        ("queue-idle", "queue-idle", "midnight-fudge"),
+        ("queue-clear", "queue-clear", "midnight-fudge"),
+        ("queue-background", "queue-background", "midnight-fudge"),
     ]
     if args.live_updates:
         cases.append(("updates", "updates", "midnight-fudge"))
     if args.live_stream:
         cases.extend([("live-stream", "live-stream", "midnight-fudge"), ("live-wait", "live-wait", "midnight-fudge")])
     selected = set(args.scenarios)
+    if os.environ.get("GDK_BACKEND") != "x11":
+        cases = [case for case in cases if not case[1].startswith("thought-clicks-")]
     cases = [case for case in cases if not selected or case[1] in selected]
     assert cases, "no matching scenarios"
     for name, scenario, theme in cases:

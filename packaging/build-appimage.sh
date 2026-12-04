@@ -51,9 +51,14 @@ StartupNotify=true
 StartupWMClass=io.github.FrameT.PiDesktop
 EOF
 
+# Keep the text stack together: Pango and HarfBuzz Subset use symbols that
+# older host Fontconfig/HarfBuzz/FreeType copies may not provide.
 PATH="$tools:$PATH" APPIMAGE_EXTRACT_AND_RUN=1 LINUXDEPLOY_OUTPUT_VERSION="$version" \
     "$tools/linuxdeploy" --appdir "$appdir" \
     --executable "$appdir/usr/bin/pi-desktop" \
+    --library "$(pkg-config --variable=libdir fontconfig)/libfontconfig.so.1" \
+    --library "$(pkg-config --variable=libdir harfbuzz)/libharfbuzz.so.0" \
+    --library "$(pkg-config --variable=libdir freetype2)/libfreetype.so.6" \
     --desktop-file "$appdir/usr/share/applications/io.github.FrameT.PiDesktop.desktop" \
     --icon-file "$appdir/usr/share/icons/hicolor/256x256/apps/pi-desktop.png" \
     --plugin gtk
@@ -65,8 +70,12 @@ this_dir="$(readlink -f "$(dirname "$0")")"
 case "${1:-}" in
     --version|-V) exec "$this_dir"/AppRun.wrapped "$@" ;;
 esac
+requested_gdk_backend="${GDK_BACKEND:-}"
 if [ -r "$this_dir/apprun-hooks/linuxdeploy-plugin-gtk.sh" ]; then
     . "$this_dir/apprun-hooks/linuxdeploy-plugin-gtk.sh"
+fi
+if [ -n "$requested_gdk_backend" ]; then
+    export GDK_BACKEND="$requested_gdk_backend"
 fi
 font_dir="${XDG_DATA_HOME:-$HOME/.local/share}/fonts/pi-desktop"
 if [ ! -f "$font_dir/PixelifySans.ttf" ]; then
