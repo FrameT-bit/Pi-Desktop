@@ -45,10 +45,15 @@ impl Transport {
 }
 
 fn local_transport(config: &Config) -> Transport {
+    let workspace = config::expand_home(config.effective_workspace());
+    // Pi starts inside the workspace. On a machine that never ran the app the
+    // folder does not exist yet, and starting there fails with
+    // "No such file or directory".
+    let _ = std::fs::create_dir_all(&workspace);
     match resolve_pi_bin(&config.bin) {
         Ok(bin) => Transport::Local(LocalTransport {
             bin: Some(bin),
-            workspace: config::expand_home(config.effective_workspace()),
+            workspace,
             args: config.args(),
         }),
         Err(expected) => Transport::Missing { expected },
@@ -70,7 +75,13 @@ pub fn resolve_pi_bin(configured: &str) -> Result<PathBuf, String> {
         return Err(path.display().to_string());
     }
 
-    for candidate in [expected.clone(), config::home_file(".local/bin/pi")] {
+    for candidate in [
+        expected.clone(),
+        config::home_file(".local/bin/pi"),
+        // Where Pi's own installer puts it (curl -fsSL https://pi.dev/install.sh | sh)
+        // when no directory of the user is on PATH.
+        config::home_file(".pi/agent/bin/pi"),
+    ] {
         if is_executable(&candidate) {
             return Ok(candidate);
         }
