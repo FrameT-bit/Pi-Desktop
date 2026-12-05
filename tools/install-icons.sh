@@ -49,7 +49,7 @@ Icon=pi-desktop
 Terminal=false
 Categories=Development;
 StartupNotify=true
-StartupWMClass=io.github.FrameT.PiDesktop
+StartupWMClass=pi-desktop
 EOF
 chmod 644 "$desktop"
 

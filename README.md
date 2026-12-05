@@ -149,9 +149,13 @@ and the preinstalled extension bundle.
 
 ## Requirements
 
-- Stable Rust (1.83 or newer)
-- GTK4 (>= 4.16) and libadwaita (>= 1.5)
-- The `pi` binary available on `PATH` or configured in `config.ini`
+- Linux. The package carries GTK4 and libadwaita; the system provides glibc
+  2.39 or newer and the X11 base libraries.
+- To build from source instead: stable Rust (1.83 or newer), GTK4 (>= 4.16) and
+  libadwaita (>= 1.5).
+- The `pi` binary, found on `PATH` or at the path set in `config.ini`. Install it
+  with Pi's own installer, `curl -fsSL https://pi.dev/install.sh | sh`, or with
+  Node.js 22.19 or newer run `npm install -g @earendil-works/pi-coding-agent`.
 - The fonts in `resources/fonts/` (installed by the script below)
 
 ## Install
@@ -162,24 +166,35 @@ curl -fsSL https://framet-bit.github.io/Pi-Desktop/install.sh | bash
 
 The same URL is the project's landing page, at <https://framet-bit.github.io/Pi-Desktop/>.
 
-The installer builds the latest release from source and installs it into the
-current user's home, as `~/.local/bin/pi-desktop` plus the desktop entry, the
-icons and the bundled fonts. It compiles at low priority with half the cores and
-keeps a reusable cache, so a later run only rebuilds what changed. Interrupting
-it is safe, the next run continues. Nothing is written outside your home.
+The installer downloads the release's self-contained package, about 43 MB, and
+installs it into the current user's home, as `~/.local/bin/pi-desktop` plus the
+desktop entry and the icons. Nothing is compiled and no password is needed. The
+package's checksum is verified against the manifest of the release, and the
+installer names anything the system lacks before it downloads.
+
+When the `pi` command is missing, the installer offers to run Pi's own
+installer on the same terminal; `--no-pi` skips the offer. The app is opened
+from the applications menu, or with `~/.local/bin/pi-desktop`.
 
 Maintenance uses the same command.
 
 ```sh
-curl -fsSL ... | bash -s -- --update      # rebuild the latest release
+curl -fsSL ... | bash -s -- --update      # install the latest release
 curl -fsSL ... | bash -s -- --status      # show what is installed
 curl -fsSL ... | bash -s -- --uninstall   # remove the app; keep settings
 curl -fsSL ... | bash -s -- --dry-run     # print the plan; write nothing
 ```
 
-Only the GTK4 development packages need root, and only on the first run.
+### Build from source
 
-| system | GTK4 | supported |
+`--from-source` builds the latest release on your computer instead of
+downloading the package. A release without a package is built that way too. It
+compiles at low priority with half the cores and keeps a reusable cache, so a
+later run only rebuilds what changed. Interrupting it is safe; the next run
+continues. Only the GTK4 development packages need root, and only on the first
+run.
+
+| system | GTK4 | builds from source |
 |---|---|---|
 | Fedora 41 or newer | 4.16+ | yes |
 | Ubuntu 25.04 or newer | 4.18+ | yes |
@@ -187,10 +202,10 @@ Only the GTK4 development packages need root, and only on the first run.
 | Arch, openSUSE Tumbleweed | current | yes |
 | Ubuntu 24.04 LTS, Debian 12 | 4.14, 4.8 | no, GTK4 is too old |
 
-When GTK4 is too old the installer stops before writing anything and asks
-whether to upgrade the distribution, which is the recommended path, or to build
-inside a rootless podman container with `--container`. That build leaves the
-system packages untouched.
+When GTK4 is too old for a local build, the installer stops before writing
+anything and asks whether to upgrade the distribution, which is the recommended
+path, or to build inside a rootless podman container with `--container`. That
+build leaves the system packages untouched.
 
 ## One-click setup from a checkout
 
@@ -266,7 +281,7 @@ from the provider's own favicon or press mark.
 ## Layout
 
 ```text
-install.sh                builds from source and installs for the current user
+install.sh                installs the release package for the current user; --from-source builds here
 build.rs                  generates tokens and CSS from resources/tokens-site.json
 resources/style.rules.css layout rules, no literal color
 resources/style.css       generated at build time; do not edit by hand

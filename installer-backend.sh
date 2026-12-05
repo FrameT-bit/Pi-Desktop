@@ -127,7 +127,9 @@ plan_line() { printf 'STEP|%s|%s|%s\n' "$1" "$2" "$3"; }
 
 do_plan() {
     local ok=0
-    check_requirements >/dev/null || ok=1
+    # The checks stay visible: in a terminal they are the only thing that
+    # says which requirement is missing.
+    check_requirements || ok=1
     plan_line 5 "check" "source, Rust and GTK4/libadwaita"
     if [[ $WITH_BUILD == 1 ]]; then plan_line 30 "build" "cargo build --release"; fi
     plan_line 55 "binary" "$EXEC_PATH"
@@ -189,7 +191,7 @@ Icon=pi-desktop
 Terminal=false
 Categories=Development;
 StartupNotify=true
-StartupWMClass=io.github.FrameT.PiDesktop
+StartupWMClass=pi-desktop
 EOF
         chmod 644 "$DESKTOP_FILE"
     else
@@ -210,7 +212,7 @@ EOF
 }
 
 do_install() {
-    check_requirements >/dev/null || die "required dependencies are missing"
+    check_requirements || die "required dependencies are missing"
     build_binary
     install_binary
     install_fonts

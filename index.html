@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pi Desktop, a native GTK4 desktop for the Pi coding agent</title>
-<meta name="description" content="Pi Desktop is a native GTK4 and libadwaita client for the Pi coding agent. One command builds it from source into your home directory.">
+<meta name="description" content="Pi Desktop is a native GTK4 and libadwaita client for the Pi coding agent. One command installs it into your home directory.">
 <meta property="og:title" content="Pi Desktop">
-<meta property="og:description" content="A native GTK4 desktop for the Pi coding agent. One command builds it from source.">
+<meta property="og:description" content="A native GTK4 desktop for the Pi coding agent. One command installs it.">
 <meta property="og:image" content="https://framet-bit.github.io/Pi-Desktop/design/banner-github.png">
 <meta property="og:type" content="website">
 <meta name="color-scheme" content="dark light">
@@ -342,7 +342,7 @@
       </button>
     </div>
 
-    <p class="note">It compiles on your machine. The first run takes about 4 to 8 minutes and 1 GB of disk, at low priority with half your cores. Later runs rebuild only what changed, and the app itself runs offline.</p>
+    <p class="note">It downloads a self-contained package of about 43 MB into your home directory. Nothing is compiled and no password is needed. If the Pi coding agent is not installed yet, it offers to install that too. Add <code>--from-source</code> to build it on your machine instead.</p>
 
     <p class="quicklinks">
       <a href="https://github.com/FrameT-bit/Pi-Desktop/releases">Releases</a>
@@ -376,33 +376,32 @@
 
   <section class="block wrap" id="requirements">
     <h2>What it needs</h2>
-    <p class="sub">Pi Desktop is built against GTK4 4.16 and libadwaita 1.5, which is a distribution package. The installer reads both versions before it compiles anything, so a system that cannot build is told in two seconds instead of failing halfway through the compiler.</p>
+    <p class="sub">The package carries GTK4 and libadwaita, so their versions on your system do not matter. Your system provides glibc 2.39 or newer and the X11 base libraries; the installer names anything that is missing before it downloads the package.</p>
 
     <table class="requirements">
       <thead>
-        <tr><th>System</th><th>GTK4</th><th>Install</th></tr>
+        <tr><th>System</th><th>glibc</th><th>Install</th></tr>
       </thead>
       <tbody>
-        <tr><td>Fedora 41 or newer</td><td class="version">4.16 and up</td><td class="yes">supported</td></tr>
-        <tr><td>Ubuntu 25.04 or newer</td><td class="version">4.18 and up</td><td class="yes">supported</td></tr>
-        <tr><td>Debian 13 or newer</td><td class="version">4.18 and up</td><td class="yes">supported</td></tr>
+        <tr><td>Ubuntu 24.04 LTS or newer</td><td class="version">2.39 and up</td><td class="yes">supported</td></tr>
+        <tr><td>Fedora 41 or newer</td><td class="version">2.40 and up</td><td class="yes">supported</td></tr>
+        <tr><td>Debian 13 or newer</td><td class="version">2.41 and up</td><td class="yes">supported</td></tr>
         <tr><td>Arch, openSUSE Tumbleweed</td><td class="version">current</td><td class="yes">supported</td></tr>
-        <tr><td>Ubuntu 24.04 LTS</td><td class="version">4.14</td><td class="careful">build in a container</td></tr>
-        <tr><td>Debian 12</td><td class="version">4.8</td><td class="no">not supported</td></tr>
+        <tr><td>Debian 12, Ubuntu 22.04</td><td class="version">2.36, 2.35</td><td class="no">not supported</td></tr>
       </tbody>
     </table>
 
-    <p class="sub" style="margin-top:26px">On a system whose GTK4 is too old the installer stops and asks whether to upgrade the distribution or to build inside a rootless podman container, with <code>--container</code>. That build leaves the system packages untouched. If your machine has no Rust 1.83 or newer, the installer puts one in the app's own directory, so nothing outside your home changes.</p>
+    <p class="sub" style="margin-top:26px">With <code>--from-source</code> the app is built on your computer, and the GTK4 development packages are the only part that needs root. On a system whose GTK4 is too old for that, the installer stops and asks whether to upgrade the distribution or to build inside a rootless podman container, with <code>--container</code>. If your machine has no Rust 1.83 or newer, the installer puts one in the app's own directory, so nothing outside your home changes.</p>
   </section>
 
   <section class="block wrap" id="maintain">
     <h2>Keep it current</h2>
-    <p class="sub">The same command does maintenance. Add <code>--dry-run</code> to see the plan before anything happens, and <code>--background</code> to detach the build and keep working.</p>
+    <p class="sub">The same command does maintenance. Add <code>--dry-run</code> to see the plan before anything happens.</p>
 
     <div class="commands">
       <div class="command">
         <span class="flag">--update</span>
-        <span class="what">rebuild the latest release; only what changed is recompiled</span>
+        <span class="what">install the latest release</span>
       </div>
       <div class="command">
         <span class="flag">--status</span>
@@ -410,7 +409,7 @@
       </div>
       <div class="command">
         <span class="flag">--uninstall</span>
-        <span class="what">remove the app, the toolchain it added and the launcher; keep your settings</span>
+        <span class="what">remove the app, its package and the launcher; keep your settings</span>
       </div>
     </div>
   </section>

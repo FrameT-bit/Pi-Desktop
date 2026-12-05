@@ -1,31 +1,36 @@
 #!/usr/bin/env bash
-# Pi Desktop installer: builds Pi Desktop from source and installs it into the
-# current user's home.
+# Pi Desktop installer: installs Pi Desktop into the current user's home.
 #
 #   curl -fsSL https://framet-bit.github.io/Pi-Desktop/install.sh | bash
 #   curl -fsSL ... | bash -s -- --update
 #   curl -fsSL ... | bash -s -- --uninstall
 #
+# By default it downloads the release's self-contained package (an AppImage
+# that carries GTK4), so no password is needed and nothing is compiled.
+# --from-source builds on this computer instead.
+#
 # Options:
 #   --version X.Y.Z   install a specific release instead of the latest one
-#   --update          same as a plain run: rebuild the latest release
+#   --update          same as a plain run: install the latest release
+#   --from-source     build on this computer instead of downloading the package
+#   --no-pi           do not offer to install the Pi coding agent
 #   --from PATH       build a local checkout instead of downloading a release
-#   --container       build inside a rootless podman container, never touching
-#                     the host packages
-#   --deps-only       install the build dependencies and stop
+#   --container       with --from-source: build inside a rootless podman
+#                     container, never touching the host packages
+#   --deps-only       with --from-source: install the build dependencies and stop
 #   --jobs N          compiler parallelism (default: half the cores, 2 to 8)
 #   --no-sudo         never call sudo; print the commands instead
-#   --background      detach the build and print the log path
+#   --background      detach a build and print the log path
 #   --dry-run         print the plan and write nothing
 #   --yes             accept defaults; never prompt
 #   --uninstall       remove the app, keeping configuration and cache
-#   --purge           with --uninstall: also remove the build cache
+#   --purge           with --uninstall: also remove the download and build cache
 #   --status          report what is installed
 #   --self-test       check the installer's own helpers
 #   --verbose         stream the complete compiler output
 #
-# Installation is user-level. Only the GTK4 development packages need root,
-# and --container avoids even that.
+# Installation is user-level. Only a build from source needs root, for the
+# GTK4 development packages.
 set -Eeuo pipefail
 
 # Child processes must not inherit translated libc messages. The application
@@ -40,9 +45,12 @@ readonly PROJECT_URL="https://github.com/$REPO"
 readonly MIN_GTK=4.16
 readonly MIN_LIBADWAITA=1.5
 readonly MIN_RUST=1.83
-readonly NEED_KB=3145728
+NEED_KB=3145728
 readonly CONTAINER_IMAGE=${PI_DESKTOP_CONTAINER_IMAGE:-docker.io/library/fedora:42}
 readonly CONTAINER_PACKAGES="gtk4-devel libadwaita-devel gcc pkgconf-pkg-config patchelf file desktop-file-utils curl tar findutils rust cargo"
+# Where the releases keep the package and its manifest (see
+# packaging/build-appimage.sh): $RELEASES_URL/download/vX.Y.Z/
+readonly RELEASES_URL=${PI_DESKTOP_RELEASES_URL:-https://github.com/$REPO/releases/download}
 
 BIN_DIR=$HOME/.local/bin
 DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -53,6 +61,7 @@ TOOLCHAIN=$APP_DATA/rust
 CACHE=$CACHE_HOME/pi-desktop
 SRC_DIR=$CACHE/src
 TARGET_DIR=$CACHE/target
+PACKAGE_DIR=$CACHE/packages
 BUILD_LOG=$CACHE/build.log
 STATE_FILE=$STATE_HOME/pi-desktop/install.json
 DESKTOP_FILE=$DATA_HOME/applications/io.github.FrameT.PiDesktop.desktop
@@ -69,9 +78,20 @@ DEPS_ONLY=0
 BACKGROUND=0
 VERBOSE=0
 WANT_CONTAINER=0
+WANT_SOURCE=0
+NO_PI=0
+INSTALL_PI=0
 PURGE=0
 SELF_TEST=0
-METHOD=native
+# package: download the release's self-contained package (the default);
+# native: build here with the system's development packages;
+# container: build here inside podman.
+METHOD=package
+PACKAGE_FILE=""
+PACKAGE_SIZE=""
+PACKAGE_SHA256=""
+PACKAGE_GLIBC=""
+PACKAGE_SYSTEM_LIBS=""
 PACKAGE_MANAGER=unknown
 DISTRO_ID=""
 DISTRO_LIKE=""
@@ -104,10 +124,12 @@ die() { printf '\nerror: %s%s%s\n' "$C_ERR" "$*" "$C_RESET" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 trap_trap() {
+    # This handler must not trigger itself.
+    trap - ERR
     local status=$1 line=$2
-    printf '\nerror: the installer stopped at line %s (exit %s).\n' "$line" "$status" >&2
-    [ -f "$BUILD_LOG" ] && printf 'build log: %s\n' "$BUILD_LOG" >&2
-    printf 'please report it at %s/issues\n' "$PROJECT_URL" >&2
+    printf '\nerror: the installer stopped in %s (line %s, exit %s).\n' "${FUNCNAME[1]:-the main script}" "$line" "$status" >&2
+    if [ -f "$BUILD_LOG" ]; then printf 'log: %s\n' "$BUILD_LOG" >&2; fi
+    printf 'If it happens again, report it at %s/issues with the lines above.\n' "$PROJECT_URL" >&2
     exit "$status"
 }
 trap 'trap_trap $? $LINENO' ERR
@@ -128,6 +150,10 @@ ask() {
 
 numbers_of() {
     local value=${1:-0} out="" part
+    # pacman prints an epoch in front of the version: 1:4.24.2-1 is 4.24.2.
+    case $value in
+        [0-9]*:[0-9]*) value=${value#*:} ;;
+    esac
     local IFS=.
     for part in $value; do
         part=${part%%[!0-9]*}
@@ -210,11 +236,15 @@ default_jobs() {
 sudo_prepare() {
     if [ "$(id -u)" = 0 ]; then SUDO=""; return 0; fi
     if [ "$NO_SUDO" = 1 ]; then return 0; fi
+    have sudo || die "sudo is not installed. Install the development packages as root, then run the installer again:
+  $(dependency_hint)"
     if [ "$ASSUME_YES" = 1 ]; then
         sudo -n true 2>/dev/null || die "sudo needs a password; rerun without --yes, or install the development packages yourself."
         SUDO="sudo -n"
         return 0
     fi
+    # Some sudo setups ask for a password on -v even when the user needs none.
+    if sudo -n true 2>/dev/null; then SUDO="sudo"; return 0; fi
     sudo -v || die "sudo authentication failed."
     SUDO="sudo"
 }
@@ -247,17 +277,21 @@ candidate_gtk_version() {
         printf '%s\n' "$PD_INSTALLER_FAKE_CANDIDATE"
         return 0
     fi
+    # A query fails when the package metadata is missing or cannot be read by
+    # this user. That leaves the version unknown; it is not a reason to stop.
+    local candidate=""
     case $PACKAGE_MANAGER in
-        dnf) timeout 30 dnf -q info --available gtk4-devel 2>/dev/null | sed -n 's/^Version *: *//p' | head -1 ;;
-        apt) timeout 30 apt-cache policy libgtk-4-dev 2>/dev/null | sed -n 's/^ *Candidate: *//p' | head -1 ;;
-        pacman) timeout 30 pacman -Si gtk4 2>/dev/null | sed -n 's/^Version *: *//p' | head -1 ;;
-        zypper) timeout 30 zypper -q info gtk4-devel 2>/dev/null | sed -n 's/^Version *: *//p' | head -1 ;;
+        dnf) candidate=$(timeout 30 dnf -q info --available gtk4-devel 2>/dev/null | sed -n 's/^Version *: *//p' | head -1 || true) ;;
+        apt) candidate=$(timeout 30 apt-cache policy libgtk-4-dev 2>/dev/null | sed -n 's/^ *Candidate: *//p' | grep -vx '(none)' | head -1 || true) ;;
+        pacman) candidate=$(timeout 30 pacman -Si gtk4 2>/dev/null | sed -n 's/^Version *: *//p' | head -1 || true) ;;
+        zypper) candidate=$(timeout 30 zypper -q info gtk4-devel 2>/dev/null | sed -n 's/^Version *: *//p' | head -1 || true) ;;
     esac
+    printf '%s\n' "$candidate"
 }
 
 upgrade_hint() {
     case $DISTRO_ID in
-        ubuntu) say "  Ubuntu: sudo do-release-upgrade    (24.04 -> 24.10 -> 25.04)" ;;
+        ubuntu) say "  Ubuntu: sudo do-release-upgrade    (24.04 LTS -> 26.04 LTS)" ;;
         debian) say "  Debian: upgrade to 13 (trixie), which ships GTK4 4.18" ;;
         fedora) say "  Fedora: sudo dnf system-upgrade download --releasever=42 && sudo dnf system-upgrade reboot" ;;
         arch) say "  Arch:   sudo pacman -Syu" ;;
@@ -429,7 +463,8 @@ low_priority() {
 }
 
 filter_build_output() {
-    grep --line-buffered -E '^ *(Compiling) |^ *(Finished) |^error|error\[' || true
+    # Build noise stays out; failures of any tool (cargo, dnf, podman) get through.
+    grep --line-buffered -iE '^ *(Compiling) |^ *(Finished) |error' || true
 }
 
 build_native() {
@@ -441,6 +476,7 @@ build_native() {
     say "  $jobs jobs at low priority; log: $BUILD_LOG"
     say "  Ctrl-C is safe: rerunning this command continues from here."
     set +e
+    trap - ERR
     (
         cd "$SOURCE_DIR" || exit 1
         # shellcheck disable=SC2086
@@ -450,6 +486,7 @@ build_native() {
     }
     rc=${PIPESTATUS[0]}
     set -e
+    trap 'trap_trap $? $LINENO' ERR
     [ "$rc" = 0 ] || die "the build failed. Full output: $BUILD_LOG"
     BUILT_BINARY=$TARGET_DIR/release/$APP
     [ -x "$BUILT_BINARY" ] || die "the build produced no binary at $BUILT_BINARY"
@@ -459,10 +496,19 @@ build_native() {
 build_in_container() {
     step "Building inside podman ($CONTAINER_IMAGE)"
     say "  No system packages are touched. First run pulls the image and the tools."
-    mkdir -p "$(dirname "$BUILD_LOG")"
+    # Said here, before the long build, and again if the binary cannot load.
+    if wayland_client_missing; then
+        warn "this system has no Wayland client library (libwayland-client.so.0), and the app needs it to start"
+        say "    install it with: $(wayland_client_hint)"
+    fi
+    # The glibc of the bundle is checked with objdump when the bundle is installed.
+    have objdump || warn "objdump is missing, so the glibc check of the bundle will be skipped; install binutils to have it"
+    # podman does not create a bind-mount source that carries a relabel option (:z).
+    mkdir -p "$(dirname "$BUILD_LOG")" "$CACHE/container-target"
     rm -rf "$SOURCE_DIR/dist" "$SOURCE_DIR/build"
     local rc=0
     set +e
+    trap - ERR
     podman run --rm \
         -v "$SOURCE_DIR:/src:rw,z" -w /src \
         -v "$CACHE/container-target:/target:rw,z" \
@@ -475,6 +521,7 @@ build_in_container() {
     }
     rc=${PIPESTATUS[0]}
     set -e
+    trap 'trap_trap $? $LINENO' ERR
     [ "$rc" = 0 ] || die "the container build failed. Full output: $BUILD_LOG"
     BUILT_IMAGE=$(printf '%s\n' "$SOURCE_DIR"/dist/*.AppImage 2>/dev/null | tail -1)
     [ -f "$BUILT_IMAGE" ] || die "the container build produced no AppImage."
@@ -522,13 +569,160 @@ check_runtime_compatibility() {
     exit 1
 }
 
+# --- the package ------------------------------------------------------------
+
+# A quoted or a numeric field of a small JSON text; empty when it is absent.
+json_field() {
+    local json=$1 name=$2
+    json=$(printf '%s' "$json" | tr -d '\n')
+    printf '%s\n' "$json" | sed -n "s/.*\"$name\": *\"\([^\"]*\)\".*/\1/p" | head -1
+    printf '%s\n' "$json" | sed -n "s/.*\"$name\": *\([0-9][0-9]*\).*/\1/p" | head -1
+}
+
+sha256_of() {
+    if have sha256sum; then sha256sum "$1" | cut -d' ' -f1
+    else shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+
+download_file() {
+    local url=$1 out=$2
+    if [ -t 1 ]; then curl -fL --progress-bar --max-time 1800 -o "$out" "$url"
+    else curl -fsSL --max-time 1800 -o "$out" "$url"; fi
+}
+
+# Reads the manifest of the release into the PACKAGE_* variables. Fails when
+# the release has no package, or when the manifest does not describe this
+# release's package.
+read_manifest() {
+    local manifest
+    manifest=$(curl -fsSL --max-time 30 "$RELEASES_URL/download/v$VERSION/manifest.json" 2>/dev/null) || return 1
+    PACKAGE_SHA256=$(json_field "$manifest" sha256)
+    PACKAGE_FILE=$(json_field "$manifest" file)
+    PACKAGE_SIZE=$(json_field "$manifest" size)
+    PACKAGE_GLIBC=$(json_field "$manifest" glibc_required)
+    PACKAGE_SYSTEM_LIBS=$(printf '%s' "$manifest" | tr -d '\n' |
+        sed -n 's/.*"system_libraries": *\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr ',' ' ')
+    printf '%s' "$PACKAGE_SHA256" | grep -qE '^[a-f0-9]{64}$' || return 1
+    [ "$PACKAGE_FILE" = "Pi-Desktop-$VERSION-x86_64.AppImage" ] || return 1
+    [ -n "$PACKAGE_SIZE" ] || return 1
+}
+
+# Decides how to install: from the package when the release has one for this
+# system, otherwise by building on this computer.
+choose_method() {
+    if [ "$WANT_SOURCE" = 0 ] && [ "$ARCH" = x86_64 ]; then
+        if read_manifest; then
+            METHOD=package
+            # The package, the unpacked copy, and room to spare.
+            NEED_KB=$((PACKAGE_SIZE / 1024 * 2 + 204800))
+            return 0
+        fi
+        say "  release $VERSION has no prebuilt package for this system; building on this computer instead"
+    elif [ "$WANT_SOURCE" = 0 ]; then
+        say "  there is no prebuilt package for $ARCH; building on this computer instead"
+    fi
+    if [ "$WANT_CONTAINER" = 1 ]; then
+        require_podman
+        METHOD=container
+    elif gtk_sufficient; then
+        METHOD=native
+    else
+        decide_without_gtk
+    fi
+}
+
+# The package was built on a system of some glibc version; its manifest names
+# the newest glibc symbol it uses.
+check_package_glibc() {
+    [ -n "$PACKAGE_GLIBC" ] || return 0
+    local host
+    host=$(glibc_host)
+    glibc_compatible "$PACKAGE_GLIBC" "$host" && return 0
+    printf '\nerror: the Pi Desktop %s package needs glibc %s or newer, and this system has glibc %s.\n' \
+        "$VERSION" "$PACKAGE_GLIBC" "$host" >&2
+    printf 'Upgrade the distribution to install it.\n' >&2
+    exit 1
+}
+
+# The package leaves a few base libraries to the system; its manifest names
+# them. They are checked before anything is downloaded.
+x11_hint() {
+    case $PACKAGE_MANAGER in
+        apt) printf 'sudo apt-get install libx11-6 libxcb1' ;;
+        dnf) printf 'sudo dnf install libX11 libxcb' ;;
+        pacman) printf 'sudo pacman -S --needed libx11 libxcb' ;;
+        zypper) printf 'sudo zypper install libX11-6 libxcb1' ;;
+        *) printf 'the packages that provide libX11.so.6 and libxcb.so.1' ;;
+    esac
+}
+
+check_package_system_libs() {
+    [ -n "$PACKAGE_SYSTEM_LIBS" ] || return 0
+    have ldconfig || return 0
+    local name missing=""
+    for name in $PACKAGE_SYSTEM_LIBS; do
+        ldconfig -p 2>/dev/null | grep -q "$name" || missing="$missing $name"
+    done
+    [ -z "$missing" ] && return 0
+    printf '\nerror: this system lacks base libraries the package needs from it:%s\n' "$missing" >&2
+    printf 'Install them with: %s\n' "$(x11_hint)" >&2
+    exit 1
+}
+
+install_package() {
+    local url="$RELEASES_URL/download/v$VERSION/$PACKAGE_FILE"
+    local pkg=$PACKAGE_DIR/$PACKAGE_FILE scratch actual
+    step "Downloading Pi Desktop $VERSION"
+    say "  about $((PACKAGE_SIZE / 1024 / 1024)) MB; nothing is compiled and no password is needed"
+    mkdir -p "$PACKAGE_DIR"
+    actual=""
+    [ -f "$pkg" ] && actual=$(sha256_of "$pkg")
+    if [ "$actual" != "$PACKAGE_SHA256" ]; then
+        rm -f "$pkg"
+        download_file "$url" "$pkg" || die "cannot download $url."
+        actual=$(sha256_of "$pkg")
+    fi
+    if [ "$actual" != "$PACKAGE_SHA256" ]; then
+        rm -f "$pkg"
+        die "the downloaded package does not match the checksum in the release manifest. Nothing was installed; run the command again."
+    fi
+    ok "downloaded $(( $(stat -c %s "$pkg") / 1024 / 1024 )) MB, checksum ok"
+
+    step "Installing"
+    # The AppImage unpacks itself; FUSE is not needed for that. curl saves it
+    # without the execution bit.
+    chmod +x "$pkg"
+    scratch=$(mktemp -d)
+    if ! ( cd "$scratch" && "$pkg" --appimage-extract >/dev/null 2>&1 ); then
+        rm -rf "$scratch"
+        die "cannot unpack $pkg."
+    fi
+    APP_DIR=$APP_DATA/opt/$VERSION
+    rm -rf "$APP_DIR"
+    mkdir -p "$(dirname "$APP_DIR")"
+    mv "$scratch/squashfs-root" "$APP_DIR"
+    rm -rf "$scratch"
+    check_runtime_compatibility "$APP_DIR/usr"
+    mkdir -p "$BIN_DIR"
+    printf '#!/bin/sh\nexec "%s/AppRun" "$@"\n' "$APP_DIR" >"$BIN_DIR/$APP"
+    chmod 755 "$BIN_DIR/$APP"
+    INSTALLED_PATH=$BIN_DIR/$APP
+    install_icon_and_launcher
+    # Only the installed version is kept.
+    local dir
+    for dir in "$APP_DATA"/opt/*; do
+        if [ -d "$dir" ] && [ "$dir" != "$APP_DIR" ]; then rm -rf "$dir"; fi
+    done
+}
+
 install_native() {
     step "Installing"
     local built
     built=$(version_of_binary "$BUILT_BINARY")
     [ "$built" = "$VERSION" ] || die "built version $built does not match $VERSION"
     bash "$SOURCE_DIR/tools/install-icons.sh" "$BUILT_BINARY"
-    if [ -d "$APP_DATA/opt" ]; then rm -rf "$APP_DATA/opt"; ok "removed the previous container bundle"; fi
+    if [ -d "$APP_DATA/opt" ]; then rm -rf "$APP_DATA/opt"; ok "removed the previous package"; fi
     INSTALLED_PATH=$BIN_DIR/$APP
     APP_DIR=""
 }
@@ -551,16 +745,19 @@ install_bundle() {
 exec "$APP_DIR/AppRun" "\$@"
 WRAPPER
     chmod 755 "$BIN_DIR/$APP"
-    install_icon_and_launcher
+    # The launcher's Exec line is written from this path.
     INSTALLED_PATH=$BIN_DIR/$APP
+    install_icon_and_launcher
 }
 
 install_icon_and_launcher() {
-    local source_icon=$APP_DIR/$APP.png size
-    [ -f "$source_icon" ] || source_icon=$APP_DIR/usr/share/icons/hicolor/256x256/apps/$APP.png
-    [ -f "$source_icon" ] || return 0
+    local icon size
     for size in 32 64 128 256; do
-        install -Dm644 "$source_icon" "$ICON_DIR/${size}x${size}/apps/$APP.png"
+        # The package carries one icon per size; older bundles only the 256 one.
+        icon=$APP_DIR/usr/share/icons/hicolor/${size}x${size}/apps/$APP.png
+        [ -f "$icon" ] || icon=$APP_DIR/$APP.png
+        [ -f "$icon" ] || return 0
+        install -Dm644 "$icon" "$ICON_DIR/${size}x${size}/apps/$APP.png"
     done
     mkdir -p "$(dirname "$DESKTOP_FILE")"
     cat > "$DESKTOP_FILE" <<DESKTOP
@@ -573,7 +770,7 @@ Icon=$APP
 Terminal=false
 Categories=Development;
 StartupNotify=true
-StartupWMClass=io.github.FrameT.PiDesktop
+StartupWMClass=pi-desktop
 DESKTOP
     chmod 644 "$DESKTOP_FILE"
     have gtk-update-icon-cache && gtk-update-icon-cache -f -t "$ICON_DIR" >/dev/null 2>&1 || true
@@ -587,12 +784,39 @@ version_of_binary() {
 report_runtime_failure() {
     local binary=$1 missing
     have ldd || return 0
-    missing=$(ldd "$binary" 2>&1 | grep -E 'not found|version .* not found' | head -4 || true)
+    # A bundle starts through a wrapper script; its program sits in usr/bin.
+    # ldd is run on the program itself: through the AppRun.wrapped link it
+    # does not find the bundled libraries.
+    if [ -n "$APP_DIR" ] && [ -f "$APP_DIR/usr/bin/$APP" ]; then binary=$APP_DIR/usr/bin/$APP; fi
+    missing=$(ldd "$binary" 2>&1 | grep -m4 -E 'not found|version .* not found' || true)
     if [ -n "$missing" ]; then
         say ""
         warn "this system cannot load the installed binary:"
-        printf '    %s\n' $missing
+        printf '%s\n' "$missing" | sed 's/^[[:space:]]*/    /'
+        # A bundle leaves the Wayland client library to the system, and a
+        # server installation does not have it.
+        case $missing in
+            *libwayland-client*)
+                say "  The bundle relies on the system for the Wayland client library. Install it with:"
+                say "    $(wayland_client_hint)"
+                ;;
+        esac
     fi
+}
+
+wayland_client_hint() {
+    case $PACKAGE_MANAGER in
+        apt) printf 'sudo apt-get install libwayland-client0' ;;
+        dnf) printf 'sudo dnf install libwayland-client' ;;
+        pacman) printf 'sudo pacman -S --needed wayland' ;;
+        zypper) printf 'sudo zypper install libwayland-client0' ;;
+        *) printf 'the package named libwayland-client0 (Debian, Ubuntu) or libwayland-client (Fedora)' ;;
+    esac
+}
+
+wayland_client_missing() {
+    have ldconfig || return 1
+    ! ldconfig -p 2>/dev/null | grep -q 'libwayland-client\.so\.0'
 }
 
 write_state() {
@@ -612,35 +836,69 @@ write_state() {
 STATE
 }
 
-check_pi_cli() {
+# The Pi coding agent, which the app talks to. When it is missing and a person
+# is present, the person decides whether Pi's own installer runs; --no-pi skips
+# the question. Without a terminal nothing is asked, and the end of the run
+# only says that the agent is missing.
+pi_found() {
     local found
-    if ! found=$(command -v pi 2>/dev/null); then
-        warn "the pi CLI is not on PATH; $APP_LABEL talks to it over RPC"
-        say "    npm install -g @earendil-works/pi-coding-agent"
-        return 0
-    fi
-    ok "pi CLI: $found"
-    case $found in
-        "$HOME/.local/bin/pi") ;;
-        *) warn "the app expects ~/.local/bin/pi by default; set bin= in ~/.config/$APP/config.ini to $found" ;;
+    found=$(command -v pi 2>/dev/null || true)
+    # The app looks in ~/.local/bin and ~/.pi/agent/bin before it searches PATH.
+    if [ -z "$found" ] && [ -x "$BIN_DIR/pi" ]; then found=$BIN_DIR/pi; fi
+    if [ -z "$found" ] && [ -x "$HOME/.pi/agent/bin/pi" ]; then found=$HOME/.pi/agent/bin/pi; fi
+    printf '%s\n' "$found"
+}
+
+ask_about_pi() {
+    [ "$NO_PI" = 0 ] || return 0
+    [ "$DRY_RUN" = 0 ] || return 0
+    [ -z "$(pi_found)" ] || return 0
+    if [ "$ASSUME_YES" = 1 ] || [ "$BACKGROUND" = 1 ] || ! tty_available; then return 0; fi
+    local answer
+    answer=$(ask "  $APP_LABEL needs the Pi coding agent (pi.dev), which is not installed. Install it now as well? [Y/n] " y)
+    case $answer in
+        y|Y|yes|Yes|YES) INSTALL_PI=1 ;;
     esac
 }
 
-check_path() {
-    case ":$PATH:" in
-        *":$BIN_DIR:"*) ;;
-        *) warn "$BIN_DIR is not on PATH; add this to your shell profile:"
-           say "    export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
-    esac
+# Pi's installer reads the script from stdin and its answers from the terminal.
+install_pi_cli() {
+    step "Installing the Pi coding agent"
+    say "  Pi's own installer asks its questions on this terminal."
+    trap - ERR
+    set +e
+    curl -fsSL --max-time 60 https://pi.dev/install.sh | sh
+    local rc=$?
+    set -e
+    trap 'trap_trap $? $LINENO' ERR
+    [ "$rc" -eq 0 ] || warn "Pi's installer ended with exit $rc"
 }
+
+check_pi_cli() {
+    local found
+    found=$(pi_found)
+    if [ -z "$found" ]; then
+        warn "the pi CLI is not installed; $APP_LABEL talks to it over RPC"
+        say "    install Pi with its own installer:  curl -fsSL https://pi.dev/install.sh | sh"
+        say "    or, with Node.js 22.19 or newer:     npm install -g @earendil-works/pi-coding-agent"
+        return 0
+    fi
+    ok "pi CLI: $found"
+}
+
 
 report() {
     step "Done"
     ok "version $VERSION ($1)"
-    ok "command $INSTALLED_PATH"
-    if [ -n "$APP_DIR" ]; then ok "bundle  $APP_DIR"; fi
+    ok "launcher $DESKTOP_FILE"
+    local run=$APP
+    case ":$PATH:" in
+        *":$BIN_DIR:"*) ;;
+        *) run=$INSTALLED_PATH ;;
+    esac
     say ""
-    dim "  run:        $APP"
+    dim "  open it from your applications menu, or run:"
+    dim "  $run"
     dim "  update:     rerun this installer with --update"
     dim "  uninstall:  rerun this installer with --uninstall"
 }
@@ -649,18 +907,34 @@ print_plan() {
     step "Plan"
     say "  version     $VERSION"
     local method_label=$METHOD
-    if [ "$METHOD" = container ]; then method_label="$METHOD ($CONTAINER_IMAGE)"; fi
+    case $METHOD in
+        container) method_label="$METHOD ($CONTAINER_IMAGE)" ;;
+        native) method_label="$METHOD (built on this computer)" ;;
+        package) method_label="$METHOD (self-contained, nothing compiled, no password)" ;;
+    esac
     say "  method      $method_label"
-    say "  source      ${SOURCE_DIR:-$SRC_DIR/v$VERSION}"
+    if [ "$METHOD" = package ]; then
+        say "  download    $RELEASES_URL/download/v$VERSION/$PACKAGE_FILE ($((PACKAGE_SIZE / 1024 / 1024)) MB)"
+        say "  package     $APP_DATA/opt/$VERSION"
+    else
+        say "  source      ${SOURCE_DIR:-$SRC_DIR/v$VERSION}"
+        say "  jobs        $(default_jobs)"
+    fi
     say "  cache       $CACHE"
     say "  installs    $BIN_DIR/$APP"
     say "  launcher    $DESKTOP_FILE"
-    say "  jobs        $(default_jobs)"
+    local pi_label; pi_label=$(pi_found)
+    say "  pi CLI      ${pi_label:-not installed: the installer offers to install it}"
     local packages_label='none on the host'
     if [ "$METHOD" = native ]; then packages_label="GTK4 $MIN_GTK+, libadwaita $MIN_LIBADWAITA+"; fi
     say "  packages    $packages_label"
-    say "  system      $(distro_name), GTK4 ${GTK_VERSION:-none}, libadwaita ${LIBADWAITA_VERSION:-none}"
-    say "  estimate    4-8 minutes and about 1 GB of disk on a first install"
+    if [ "$METHOD" = package ]; then
+        say "  system      $(distro_name), glibc $(glibc_host) (the package needs ${PACKAGE_GLIBC:-any} or newer${PACKAGE_SYSTEM_LIBS:+ and $PACKAGE_SYSTEM_LIBS from the system})"
+        say "  estimate    about a minute"
+    else
+        say "  system      $(distro_name), GTK4 ${GTK_VERSION:-none}, libadwaita ${LIBADWAITA_VERSION:-none}"
+        say "  estimate    4-8 minutes and about 1 GB of disk on a first install"
+    fi
     say ""
     say "  dry run: nothing was written."
 }
@@ -675,13 +949,18 @@ check_disk() {
 }
 
 check_platform() {
-    [ "$(uname -s)" = Linux ] || die "$APP_LABEL builds on Linux only."
+    [ "$(uname -s)" = Linux ] || die "$APP_LABEL installs on Linux only."
     case $ARCH in
         x86_64|aarch64) ;;
         *) warn "untested architecture: $ARCH" ;;
     esac
     have curl || die "curl is required."
-    have tar || die "tar is required."
+    if [ "$METHOD" = package ]; then
+        have sha256sum || have shasum || die "sha256sum is required to check the package (package coreutils)."
+        check_package_glibc
+        check_package_system_libs
+    fi
+    if [ "$METHOD" != package ]; then have tar || die "tar is required."; fi
     if [ "$METHOD" = container ] && [ "$ARCH" != x86_64 ]; then
         die "the container build produces an x86_64 bundle only; build natively on $ARCH."
     fi
@@ -706,49 +985,64 @@ detach() {
 
 run_install() {
     step "$APP_LABEL installer"
-    say "  builds from source into $HOME; only the GTK4 development packages need root"
+    ask_about_pi
     detach
     check_platform
     resolve_version
-    SOURCE_DIR=${FROM_DIR:-$SRC_DIR/v$VERSION}
     read_gtk_versions
-    if [ "$WANT_CONTAINER" = 1 ]; then
-        require_podman
-        METHOD=container
-    elif gtk_sufficient; then
-        METHOD=native
-    else
-        decide_without_gtk
-    fi
+    choose_method
     if [ "$DRY_RUN" = 1 ]; then print_plan; exit 0; fi
     check_platform
-    if [ "$METHOD" = native ]; then
-        ensure_dependencies
-        if [ "$DEPS_ONLY" = 1 ]; then ok "development packages ready"; exit 0; fi
-        ensure_rust
+    if [ "$METHOD" = package ] && package_installed "$VERSION"; then
+        ok "version $VERSION is already installed and is the latest release"
+        exit 0
     fi
-    ensure_source
-    if [ "$METHOD" = container ]; then
-        build_in_container
-        install_bundle container
+    if [ "$METHOD" = package ]; then
+        install_package
     else
-        build_native
-        install_native
+        if [ "$METHOD" = native ]; then
+            ensure_dependencies
+            if [ "$DEPS_ONLY" = 1 ]; then ok "development packages ready"; exit 0; fi
+            ensure_rust
+        fi
+        ensure_source
+        if [ "$METHOD" = container ]; then
+            build_in_container
+            install_bundle container
+        else
+            build_native
+            install_native
+        fi
     fi
     local method_name=source
-    if [ "$METHOD" = container ]; then method_name=bundle; fi
-    write_state "$method_name"
+    case $METHOD in
+        container) method_name=bundle ;;
+        package) method_name=package ;;
+    esac
     local reported
     reported=$(version_of_binary "$INSTALLED_PATH")
     if [ "$reported" != "$VERSION" ]; then
         report_runtime_failure "$INSTALLED_PATH"
+        # Nothing is recorded: the next run installs again and reports.
         die "the installed binary reports '${reported:-nothing}', expected $VERSION"
     fi
+    write_state "$method_name"
+    if [ "$INSTALL_PI" = 1 ]; then install_pi_cli; fi
     check_pi_cli
-    check_path
     local origin='compiled here'
-    if [ "$METHOD" = container ]; then origin='built in a container'; fi
+    case $METHOD in
+        container) origin='built in a container' ;;
+        package) origin='prebuilt package' ;;
+    esac
     report "$origin"
+}
+
+# True when this version was installed from the package and its command runs.
+package_installed() {
+    local version=$1
+    [ -x "$APP_DATA/opt/$version/AppRun" ] &&
+        [ "$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$STATE_FILE" 2>/dev/null)" = "$version" ] &&
+        [ "$(version_of_binary "$BIN_DIR/$APP")" = "$version" ]
 }
 
 run_status() {
@@ -775,6 +1069,7 @@ run_uninstall() {
     local size
     for size in 32 64 128 256; do rm -f "$ICON_DIR/${size}x${size}/apps/$APP.png"; done
     ok "removed the icons"
+    if [ -d "$DATA_HOME/fonts/$APP" ]; then rm -rf "$DATA_HOME/fonts/$APP"; ok "removed the bundled fonts"; fi
     if [ -n "$app_dir" ] && [ -d "$app_dir" ]; then rm -rf "$(dirname "$app_dir")"; ok "removed the bundle"; fi
     rm -rf "$APP_DATA/rust"
     rmdir "$APP_DATA/opt" 2>/dev/null || true
@@ -783,7 +1078,7 @@ run_uninstall() {
     if [ "$PURGE" = 1 ] && [ -d "$CACHE" ]; then
         rm -rf "$CACHE"; ok "removed the build cache"
     elif [ -d "$CACHE" ]; then
-        say "  kept the build cache in $CACHE (use --purge to remove it)"
+        say "  kept the download and build cache in $CACHE (use --purge to remove it)"
     fi
     say "  kept your settings in ${XDG_CONFIG_HOME:-$HOME/.config}/$APP"
     have update-desktop-database && update-desktop-database "$(dirname "$DESKTOP_FILE")" >/dev/null 2>&1 || true
@@ -815,6 +1110,9 @@ run_self_test() {
     expect "version_ge 1.5 >= 1.5" 0 "$(ge 1.5 1.5)"
     expect "version_ge 1.2.0 < 1.5" 1 "$(ge 1.2.0 1.5)"
     expect "version_ge 10.0 >= 9.9" 0 "$(ge 10.0 9.9)"
+    expect "version_ge 1:4.24.2-1 (pacman epoch) >= 4.16" 0 "$(ge 1:4.24.2-1 4.16)"
+    expect "numbers_of 1:4.24.2-1" 4.24.2 "$(numbers_of 1:4.24.2-1)"
+    expect "numbers_of 1:3.24.4-1 (pacman epoch) < 4.16" 1 "$(ge 1:3.24.4-1 4.16)"
     expect "numbers_of 4.14.5+ds-0ubuntu0.4" 4.14.5 "$(numbers_of 4.14.5+ds-0ubuntu0.4)"
     expect "numbers_of 4.18.6+ds-2" 4.18.6 "$(numbers_of 4.18.6+ds-2)"
     expect "numbers_of 1.7.6-1~deb13u1" 1.7.6 "$(numbers_of 1.7.6-1~deb13u1)"
@@ -829,6 +1127,11 @@ run_self_test() {
     check "glibc 2.43 fits a 2.43 host" bash -c 'glibc_compatible 2.43 2.43'
     check "glibc 2.44 does not fit a 2.43 host" bash -c '! glibc_compatible 2.44 2.43'
     check "missing requirement always fits" bash -c 'glibc_compatible "" 2.43'
+    expect "json_field reads a quoted field" 4.18.6 "$(json_field '{"gtk4": "4.18.6", "size": 43}' gtk4)"
+    expect "json_field reads a numeric field" 43 "$(json_field '{"gtk4": "4.18.6", "size": 43}' size)"
+    expect "json_field reads across lines" a9b8 "$(json_field $'{"sha256":\n  "a9b8"}' sha256)"
+    expect "json_field is empty for null" "" "$(json_field '{"glibc_required": null}' glibc_required)"
+    expect "json_field is empty when absent" "" "$(json_field '{"size": 1}' missing)"
     trap 'trap_trap $? $LINENO' ERR
     say ""
     if [ "$failures" = 0 ]; then ok "all checks passed"; return 0; fi
@@ -837,25 +1140,30 @@ run_self_test() {
 
 usage() {
     cat <<'USAGE'
-Pi Desktop installer: builds from source and installs into the current user's home.
+Pi Desktop installer: installs Pi Desktop into the current user's home.
 
   curl -fsSL https://framet-bit.github.io/Pi-Desktop/install.sh | bash
   curl -fsSL ... | bash -s -- --update
   curl -fsSL ... | bash -s -- --uninstall
 
+By default the release's self-contained package is downloaded: nothing is
+compiled and no password is needed.
+
 Options:
   --version X.Y.Z   install a specific release instead of the latest one
-  --update          same as a plain run: rebuild the latest release
+  --update          same as a plain run: install the latest release
+  --from-source     build on this computer instead of downloading the package
+  --no-pi           do not offer to install the Pi coding agent
   --from PATH       build a local checkout instead of downloading a release
-  --container       build inside a rootless podman container
-  --deps-only       install the build dependencies and stop
+  --container       with --from-source: build inside a rootless podman container
+  --deps-only       with --from-source: install the build dependencies and stop
   --jobs N          compiler parallelism (default: half the cores, 2 to 8)
   --no-sudo         never call sudo; print the commands instead
-  --background      detach the build and print the log path
+  --background      detach a build and print the log path
   --dry-run         print the plan and write nothing
   --yes             accept defaults; never prompt
   --uninstall       remove the app, keeping configuration and cache
-  --purge           with --uninstall: also remove the build cache
+  --purge           with --uninstall: also remove the download and build cache
   --status          report what is installed
   --self-test       check the installer's own helpers
   --verbose         stream the complete compiler output
@@ -870,10 +1178,12 @@ ORIGINAL_ARGS=("$@")
 while [ $# -gt 0 ]; do
     case $1 in
         --version) VERSION=${2:-}; shift 2 ;;
-        --from) FROM_DIR=${2:-}; shift 2 ;;
+        --from) FROM_DIR=${2:-}; WANT_SOURCE=1; shift 2 ;;
+        --from-source) WANT_SOURCE=1; shift ;;
+        --no-pi) NO_PI=1; shift ;;
         --jobs|-j) JOBS=${2:-}; shift 2 ;;
         --update) ACTION=install; shift ;;
-        --container) WANT_CONTAINER=1; shift ;;
+        --container) WANT_CONTAINER=1; WANT_SOURCE=1; shift ;;
         --deps-only) DEPS_ONLY=1; shift ;;
         --no-sudo) NO_SUDO=1; shift ;;
         --background) BACKGROUND=1; shift ;;
