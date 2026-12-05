@@ -144,6 +144,20 @@ font_scale={FONT_SCALE}
         original = "- Prefer Rust.\n- Prefer Rust."
         (memory / "USER.md").write_text(original)
         (memory / "MEMORY.md").write_text(original)
+        if scenario.startswith("skills-"):
+            for skill_name, description in (("alpha", "Review source changes and summarize findings."),
+                                      ("beta", "Write clear release notes."),
+                                      ("gamma", "Plan a small, reproducible experiment.")):
+                folder = home / ".pi/agent/skills" / skill_name
+                folder.mkdir(parents=True)
+                (folder / "SKILL.md").write_text(
+                    f"---\nname: {skill_name}\ndescription: {description}\n---\n\n# {skill_name.title()}\n\n"
+                    "Keep the instructions and **supporting references** together.\n")
+            node = shutil.which("node")
+            assert node, "Skills integration checks require Pi's Node runtime"
+            node_link = home / ".local/node22/bin/node"
+            node_link.parent.mkdir(parents=True)
+            node_link.symlink_to(node)
         env = dict(os.environ, HOME=str(home), PI_DESKTOP_CONFIG=str(config), PI_BIN=str(fixture),
                    PI_CODING_AGENT_DIR=str(home / ".pi/agent"), PI_DESKTOP_THEME=theme,
                    PI_DESKTOP_DEMO="qa", PI_DESKTOP_QA_SCENARIO=scenario,
@@ -160,6 +174,9 @@ font_scale={FONT_SCALE}
             env.update(PI_DESKTOP_SNAPSHOT_DELAY="60", PI_DESKTOP_SNAPSHOT_ON_REPORT="1")
         if scenario.startswith("thought-clicks-"):
             env.update(PI_DESKTOP_SNAPSHOT_DELAY="180", PI_DESKTOP_SNAPSHOT_TARGET="dialog")
+        if scenario.startswith("skills-"):
+            env.update(PI_DESKTOP_SNAPSHOT_DELAY="80", PI_DESKTOP_SNAPSHOT_ON_REPORT="1",
+                       PI_DESKTOP_SNAPSHOT_TARGET="dialog")
         if scenario in ("shortcuts", "thought-layout-390") or scenario.startswith("provider-list-"):
             env["PI_DESKTOP_SNAPSHOT_TARGET"] = "dialog"
         if scenario == "git-repository":
@@ -189,7 +206,7 @@ font_scale={FONT_SCALE}
         try:
             result = subprocess.run([binary], cwd=ROOT, env=env,
                                     capture_output=True, text=True,
-                                    timeout=210 if scenario.startswith("thought-clicks-") else (90 if live else 40))
+                                    timeout=210 if scenario.startswith("thought-clicks-") else (90 if live or scenario.startswith("skills-") else 40))
         except subprocess.TimeoutExpired as error:
             stderr = error.stderr or b""
             (OUTPUT / f"{name}.log").write_text(stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr)
@@ -200,7 +217,21 @@ font_scale={FONT_SCALE}
         assert "CRITICAL" not in result.stderr, result.stderr
         report = json.loads((OUTPUT / f"{name}.json").read_text())
         feature = report["feature"]
-        if scenario.startswith("thought-clicks-"):
+        if scenario.startswith("skills-"):
+            for key in ("sidebar", "loaded", "toggled", "persisted", "grouped", "collapse_retained",
+                        "searched", "read", "created", "removed", "restored", "running_guard", "reloaded"):
+                assert feature[key], (key, feature)
+            if os.environ.get("GDK_BACKEND") == "x11":
+                assert feature["physical_checkbox"], feature
+            assert feature["width"] == (390 if scenario.endswith("390") else 1280), feature
+            assert not feature["overflow"], feature
+            assert feature["root"][1] >= 0 and sum(feature["root"][1::2]) <= feature["height"], feature
+            for control in feature["controls"]:
+                assert control[2] >= 44 and control[3] >= 44, control
+                assert control[0] >= 0 and control[0] + control[2] <= feature["width"], control
+            assert contrast(feature["foreground"], feature["background"]) >= 4.5, feature
+            assert contrast(feature["muted"], feature["background"]) >= 4.5, feature
+        elif scenario.startswith("thought-clicks-"):
             assert feature["physical_pointer"] and len(feature["cases"]) == 12, feature
             for case in feature["cases"]:
                 for key in ("opened", "closed", "persisted", "live_preserved", "finish_preserved",
@@ -543,6 +574,10 @@ if __name__ == "__main__":
         ("queue-idle", "queue-idle", "midnight-fudge"),
         ("queue-clear", "queue-clear", "midnight-fudge"),
         ("queue-background", "queue-background", "midnight-fudge"),
+        ("skills-dark-390", "skills-390", "midnight-fudge"),
+        ("skills-dark-1280", "skills-1280", "midnight-fudge"),
+        ("skills-light-390", "skills-390", "oat-milk"),
+        ("skills-light-1280", "skills-1280", "oat-milk"),
     ]
     if args.live_updates:
         cases.append(("updates", "updates", "midnight-fudge"))

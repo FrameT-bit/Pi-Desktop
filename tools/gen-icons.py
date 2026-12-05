@@ -11,36 +11,42 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "resources/icons/ui"
 SOURCE = ROOT / "resources/icons/src"
-NEW = ("brain", "globe", "file-plus", "play", "circle", "help")
+NEW = ("brain", "globe", "file-plus", "play", "circle", "help", "book-open")
+PHOSPHOR = ("brain", "file-plus", "book-open")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fetch-sources", action="store_true", help="Vendor missing Pixelarticons/Phosphor glyph SVGs (MIT)")
+    parser.add_argument("--only", nargs="+", help="Generate only the named glyphs; leave other assets untouched")
     args = parser.parse_args()
+    available = {p.name.removesuffix("-ink-dark-1x.png") for p in OUT.glob("*-ink-dark-1x.png")} | set(NEW)
+    names = sorted(set(args.only) if args.only else available)
+    if unknown := set(names) - available:
+        parser.error(f"Unknown glyphs: {', '.join(sorted(unknown))}")
+    sources = [name for name in NEW if name in names]
     SOURCE.mkdir(exist_ok=True)
     if args.fetch_sources:
-        for name in NEW:
+        for name in sources:
             target = SOURCE / f"{name}.svg"
             if not target.exists():
                 url = (f"https://raw.githubusercontent.com/phosphor-icons/core/main/assets/fill/{name}-fill.svg"
-                       if name in ("brain", "file-plus") else
+                       if name in PHOSPHOR else
                        f"https://raw.githubusercontent.com/halfmage/pixelarticons/master/svg/{'circle-question' if name == 'help' else name}.svg")
                 data = urllib.request.urlopen(url, timeout=30).read()
                 if b"<svg" not in data:
                     raise ValueError(f"Not an SVG: {url}")
                 target.write_bytes(data)
-    for name in NEW:
+    for name in sources:
         if not (SOURCE / f"{name}.svg").is_file():
             raise FileNotFoundError(f"{name}.svg missing: run with --fetch-sources once")
     tokens = json.loads((ROOT / "resources/tokens-site.json").read_text())
-    names = sorted({p.name.removesuffix("-ink-dark-1x.png") for p in OUT.glob("*-ink-dark-1x.png")} | set(NEW))
     # Stage masks before replacing outputs; generation must never read its own new tint.
     with tempfile.TemporaryDirectory(prefix="pi-icons-") as directory:
         for name in names:
             source = SOURCE / f"{name}.svg" if name in NEW else OUT / f"{name}-ink-dark-1x.png"
             mask = Path(directory) / f"{name}.png"
-            if name in ("brain", "file-plus"):
+            if name in PHOSPHOR:
                 subprocess.run([sys.executable, str(ROOT / "tools/pixelify.py"), str(source),
                                 "-o", str(mask), "--grid", "24", "--block", "1", "--nearest", "--tint", "#ffffff"], check=True)
             else:

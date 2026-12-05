@@ -23,6 +23,7 @@ mod prompt_history;
 mod providers;
 mod rpc;
 mod session_ops;
+mod skills;
 mod state;
 mod subagents;
 mod title;

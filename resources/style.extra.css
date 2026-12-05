@@ -93,6 +93,119 @@ entry placeholder {
   background-color: alpha(@text, 0.06);
 }
 
+/* Eight compact editor lines remain usable inside scrollable skill forms. */
+:root { --skills-editor-height: 160px; }
+
+.skills-page,
+.skills-dialog {
+  padding: var(--esp-24);
+  color: var(--cor-texto);
+  min-width: 0;
+}
+
+.skills-page,
+.skills-dialog {
+  background-color: var(--cor-canvas);
+}
+
+.skills-filter {
+  padding: 0;
+}
+
+.skills-filter > button {
+  min-height: var(--altura-controle);
+  background-color: var(--cor-selecao);
+  background-image: none;
+  color: var(--cor-texto);
+  border: none;
+  border-radius: var(--raio-botao);
+  padding: 0 var(--esp-8);
+  box-shadow: none;
+}
+
+.skills-filter popover contents {
+  background-color: var(--cor-canvas);
+  color: var(--cor-texto);
+}
+
+.skills-filter popover row {
+  min-height: var(--altura-controle);
+}
+
+.skills-action,
+.skills-check,
+.skills-search,
+.skills-group > title {
+  min-height: var(--esp-alvo);
+}
+
+.skills-action,
+.skills-check {
+  min-width: var(--esp-alvo);
+}
+
+.skills-action {
+  background: none;
+  background-image: none;
+  color: var(--cor-texto);
+  border: none;
+  border-radius: var(--raio-botao);
+  box-shadow: none;
+  padding: 0 var(--esp-8);
+}
+
+.skills-action:hover,
+.skills-action:focus-visible {
+  background-color: var(--cor-selecao);
+}
+
+.skills-action.plugin-install,
+.skills-action.plugin-install:hover {
+  min-height: var(--altura-controle);
+  background-color: var(--cor-acento);
+  color: var(--cor-canvas);
+  padding: 0 var(--esp-16);
+}
+
+.skills-action:focus-visible {
+  outline: var(--fio) solid var(--cor-acento);
+}
+
+.skills-name {
+  font-size: var(--tipo-descricao);
+  font-weight: 600;
+}
+
+.skills-search.plugin-entry {
+  min-height: var(--altura-controle);
+  min-width: 0;
+}
+
+.skills-row {
+  padding: var(--esp-8) 0;
+}
+
+.skills-check {
+  padding: 0;
+  margin: 0;
+}
+
+.skills-check check {
+  min-width: var(--esp-16);
+  min-height: var(--esp-16);
+  border: var(--fio) solid var(--cor-muted);
+  background-color: var(--cor-superficie);
+}
+
+.skills-check check:checked {
+  background-color: var(--cor-acento);
+  color: var(--cor-canvas);
+}
+
+.skills-editor-scroll {
+  min-height: var(--skills-editor-height);
+}
+
 
 
 .composer-tool {

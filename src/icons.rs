@@ -139,7 +139,7 @@ mod stage_fright_tests {
 
     #[test]
     fn tool_glyphs_have_every_theme_tone_and_scale() {
-        for name in ["file", "file-plus", "pencil", "terminal", "search", "globe", "brain", "robot", "plug", "list", "check", "play", "circle", "help"] {
+        for name in ["file", "file-plus", "pencil", "terminal", "search", "globe", "brain", "book-open", "robot", "plug", "list", "check", "play", "circle", "help"] {
             for tone in ["ink", "accent", "muted"] {
                 for dark in [false, true] {
                     for scale in [1, 2] {

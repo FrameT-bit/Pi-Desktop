@@ -2,7 +2,10 @@
 
 # Pi Desktop
 
-### Stage Fright (1.8.0)
+### Stage Fright (1.8.2)
+
+The new **Skills** sidebar page manages Pi's discovered skills: checkboxes,
+custom groups, search, reading/editing, import and recoverable removal.
 
 The Git tab uses a [MeGit-inspired workbench](docs/git-workbench.md): compact
 Unstaged/Staged lists, click-to-preview diffs, Ctrl/Shift multi-selection,
@@ -44,10 +47,13 @@ The sidebar, Credits, Updates and `--version` all read the application's
 separate version number. This is the desktop app version, not the Pi RPC server's.
 
 Offline UI checks: `python3 tools/verify-ui.py` (PNGs and measurements in
-`dist/qa/1.8.0`). Use `--output PATH`, `--temp-root PATH` or `--font-scale 125`.
+`dist/qa/<app-version>`). Use `--output PATH`, `--temp-root PATH` or `--font-scale 125`.
 Checks use a private headless Mutter compositor and D-Bus session by default:
 no test windows appear on the desktop. `mutter` and `dbus-run-session` are
 development prerequisites. Visible tests require the explicit `--interactive` flag.
+Skills checks also require Pi's installed npm SDK and its current Node.js runtime.
+Run `python3 tests/verify-skills.py` for isolated SDK contract checks;
+`PI_DESKTOP_SKILLS_SDK` can point to a nonstandard npm package directory.
 The opt-in `--live-stream live-stream live-wait` cases make two ephemeral model
 calls with tools disabled. They are not part of the offline regression suite.
 
@@ -119,6 +125,13 @@ either, in Chat and Code modes.
 trash. Five or more sessions ask three times first. The trash button in the
 sidebar footer brings them back for 14 days. The project folder itself is never
 deleted, and cleanup only touches local sessions for now.
+
+**Skills.** A dedicated sidebar library for Pi's real user, trusted-project and
+package skills: search, enable/disable, collapsible custom groups, Markdown reading,
+source editing, creation and import with supporting files. Local removals are
+recoverable; package/external files are kept. Changes use Pi's settings and can be
+applied to the current idle session without interrupting background work. Managing
+skills requires the npm installation of Pi and Node.js on the selected host.
 
 **Extensions.** Memory, personas, plan mode, permissions, restore points and
 subagents are built in. Those that expose settings can be configured from the

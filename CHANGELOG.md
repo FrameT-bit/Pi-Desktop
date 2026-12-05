@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.8.2
+
+- Dedicated Skills sidebar page with search, enable/disable checkboxes, collapsible
+  custom groups, source/scope metadata and name-collision diagnostics.
+- Open-book Skills glyph, without decorative badges, in the existing icon palette
+  and pixel grid at 1×/2× scale.
+- Markdown reader and source editor with stale-file protection; create user skills
+  or import SKILL.md with supporting scripts and references.
+- Recoverable trash for owned local skills; package and external skills are
+  disabled without deleting their source files.
+- Discovery and activation use Pi's SDK and real user/project/package settings.
+  Project trust is respected; listing never installs missing packages or loads extensions.
+- Explicit reload for the current idle session; running tasks and background
+  sessions are not interrupted by skill edits.
+
 ## 1.8.1
 
 - Thought cards expand and collapse from their header or preview, retain their

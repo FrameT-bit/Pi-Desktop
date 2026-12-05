@@ -20,6 +20,7 @@ mod plan_bar;
 pub mod rail;
 pub mod settings;
 pub mod sidebar;
+pub mod skills;
 pub mod status;
 pub mod thumb;
 pub mod trash;
@@ -124,6 +125,7 @@ pub struct AppUi {
     pub chat: Rc<ChatView>,
     pub composer: Rc<Composer>,
     pub plugins: Rc<plugins::PluginsUi>,
+    pub skills: Rc<skills::SkillsUi>,
     pub jobs: Rc<jobs::JobsUi>,
     pub tree: Rc<tree::TreeUi>,
     pub artifacts: Rc<artifacts::ArtifactsUi>,
@@ -241,6 +243,7 @@ impl AppUi {
         chat.set_clarify(config.clarify);
         let composer = Composer::new();
         let plugins = plugins::PluginsUi::new();
+        let skills = skills::SkillsUi::new();
         let jobs = jobs::JobsUi::build();
         let tree = tree::TreeUi::build();
         let artifacts = artifacts::ArtifactsUi::build(crate::config::pi_agent_dir());
@@ -292,6 +295,7 @@ impl AppUi {
         stack.add_named(&jobs.root, Some("jobs"));
         stack.add_named(&tree.root, Some("tree"));
         stack.add_named(&plugins.root, Some("plugins"));
+        stack.add_named(&skills.root, Some("skills"));
         stack.add_named(&git.root, Some("git"));
         stack.set_visible_child_name("chat");
 
@@ -602,6 +606,7 @@ impl AppUi {
             chat,
             composer,
             plugins,
+            skills,
             jobs,
             tree,
             artifacts,
@@ -877,6 +882,30 @@ impl AppUi {
             let me = self.clone();
             row.button.connect_clicked(move |_| me.select_nav(index));
         }
+        let weak = Rc::downgrade(self);
+        self.skills.on_changed(move || {
+            if let Some(ui) = weak.upgrade() { ui.refresh_sidebar(); }
+        });
+        let weak = Rc::downgrade(self);
+        self.skills.on_apply(move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let key = ui.active_key.borrow().clone();
+            if ui.state.borrow().running || ui.bash_running.get() || ui.queue_has_work(&key) {
+                ui.skills.message("Wait for the current task and queue to finish. No task was stopped.", true);
+                return;
+            }
+            if !ui.state.borrow().connection.is_connected() {
+                ui.skills.message("Connect to Pi before reloading skills.", true);
+                return;
+            }
+            let path = ui.open_session_path();
+            let session = ui.state.borrow().session_id.clone();
+            let config = ui.config.borrow().for_session(path.as_deref(),
+                if path.is_some() { None } else { Some(&session) });
+            ui.queue_pumps.borrow_mut().remove(&(Rc::as_ptr(&key) as usize));
+            ui.reconnect(config);
+            ui.skills.message("Reload requested for the current idle session. Background tasks were not interrupted.", false);
+        });
 
         let me = self.clone();
         self.sidebar.set_on_session(move |index| me.select_session(index));
@@ -2994,6 +3023,14 @@ impl AppUi {
             }
             return;
         }
+        if index == 6 {
+            self.stack.set_visible_child_name("skills");
+            self.skills.set_context(crate::skills::Context {
+                transport: self.transport.borrow().clone(), config: self.config.borrow().clone(),
+            });
+            self.refresh_sidebar();
+            return;
+        }
         if index == 0 {
             self.stack.set_visible_child_name("artifacts");
             self.artifacts.refresh();
@@ -4055,6 +4092,10 @@ impl AppUi {
                 me.select_nav(4)
             }));
             let me = self.clone();
+            items.push(Item::new("Skills", "read, enable, group and manage Pi skills", "ACTIONS", move || {
+                me.select_nav(6)
+            }));
+            let me = self.clone();
             items.push(Item::new("Git workbench", "stage, diff, commit and history", "ACTIONS", move || {
                 me.select_nav(5)
             }));
@@ -4161,6 +4202,11 @@ impl AppUi {
         self.refresh_status();
         if reconnect {
             self.reconnect(config);
+        }
+        if self.stack.visible_child_name().as_deref() == Some("skills") {
+            self.skills.set_context(crate::skills::Context {
+                transport: self.transport.borrow().clone(), config: self.config.borrow().clone(),
+            });
         }
     }
 
@@ -6005,6 +6051,11 @@ impl AppUi {
             self.tree.count(),
             state.plugins.len(),
         );
+        if let Some(row) = self.sidebar.nav.get(6) {
+            let count = self.skills.count();
+            row.count.set_text(&count.to_string());
+            row.count.set_visible(count > 0);
+        }
         self.sidebar.set_current_session(&state.session_id);
         let activity = self.activity_snapshot(&state);
         self.sidebar

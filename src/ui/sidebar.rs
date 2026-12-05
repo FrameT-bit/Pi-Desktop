@@ -106,6 +106,7 @@ impl SidebarUi {
             ("Tree", "tree", 0),
             ("Extensions", "plug", state.plugins.len()),
             ("Git", "fork", 0),
+            ("Skills", "book-open", 0),
         ];
         let mut nav = Vec::new();
         for (index, (label, icon, count)) in items.into_iter().enumerate() {
@@ -117,6 +118,7 @@ impl SidebarUi {
                 "Tree" => "ramifications and fork points of the session",
                 "Extensions" => "Pi packages installed and catalog",
                 "Git" => "open a repository, stage, diff, commit and browse history",
+                "Skills" => "read, enable, group, add and remove Pi skills",
                 _ => "",
             }));
             if index == 2 {

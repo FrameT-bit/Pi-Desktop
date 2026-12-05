@@ -152,7 +152,9 @@ pub(super) fn schedule(ui: &Rc<AppUi>) {
                 ui.open_settings_tab("PERSONALIZATION");
             }
             let mut feature = Value::Null;
-            if scenario.starts_with("queue-") {
+            if scenario.starts_with("skills-") {
+                feature = skills_checks(&ui, &scenario).await;
+            } else if scenario.starts_with("queue-") {
                 ui.chat.clear();
                 let mut running_after_abort_ack = None;
                 if scenario == "queue-idle" {
@@ -767,6 +769,126 @@ pub(super) fn schedule(ui: &Rc<AppUi>) {
             std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap()).expect("write QA report");
         });
     });
+}
+
+async fn skills_wait(ui: &super::skills::SkillsUi) {
+    for _ in 0..150 {
+        if !ui.is_busy() { break; }
+        glib::timeout_future(Duration::from_millis(100)).await;
+    }
+    assert!(!ui.is_busy(), "Skill operation timed out");
+    assert!(!ui.status.has_css_class("error"), "{}", ui.status.text());
+    glib::timeout_future(Duration::from_millis(180)).await;
+}
+
+async fn skills_checks(ui: &Rc<AppUi>, scenario: &str) -> Value {
+    let sidebar = ui.sidebar.nav.len() == 7
+        && label_texts(ui.sidebar.nav[6].button.upcast_ref()).iter().any(|text| text == "Skills");
+    ui.select_nav(6);
+    skills_wait(&ui.skills).await;
+    let loaded = ui.skills.count() == 3;
+    if let Ok(path) = std::env::var("PI_DESKTOP_SNAPSHOT") {
+        crate::snapshot(ui.window.upcast_ref(), &format!("{path}.sidebar.png"));
+    }
+    ui.state.borrow_mut().running = true;
+    ui.skills.apply.emit_clicked();
+    let running_guard = ui.state.borrow().running && ui.skills.status.has_css_class("error");
+    ui.state.borrow_mut().running = false;
+    let session = ui.state.borrow().session_id.clone();
+    ui.skills.apply.emit_clicked();
+    for _ in 0..50 {
+        if ui.state.borrow().connection.is_connected() { break; }
+        glib::timeout_future(Duration::from_millis(100)).await;
+    }
+    let reloaded = ui.state.borrow().connection.is_connected() && ui.state.borrow().session_id == session;
+    ui.stack.remove(&ui.skills.root);
+    let width = if scenario.ends_with("390") { 390 } else { 1280 };
+    let dialog = gtk::Window::builder().title("Skills library").default_width(width)
+        .default_height(800).decorated(false).child(&ui.skills.root).build();
+    dialog.present();
+    glib::timeout_future(Duration::from_millis(400)).await;
+    let alpha = ui.skills.items().into_iter().find(|s| s.name == "alpha").unwrap();
+    let check = descendants(ui.skills.list.upcast_ref()).into_iter()
+        .find_map(|w| w.downcast::<gtk::CheckButton>().ok()).unwrap();
+    let physical_checkbox = std::env::var("GDK_BACKEND").as_deref() == Ok("x11");
+    if physical_checkbox {
+        let output = std::process::Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--name", "^Skills library$"]).output().unwrap();
+        assert!(output.status.success(), "Skills test window was not found");
+        let id = String::from_utf8(output.stdout).unwrap().lines().last().unwrap().to_string();
+        let rect = check.compute_bounds(&dialog).unwrap();
+        assert!(std::process::Command::new("xdotool").args(["mousemove", "--window", &id,
+            &((rect.x() + rect.width() / 2.0) as i32).to_string(),
+            &((rect.y() + rect.height() / 2.0) as i32).to_string()]).status().unwrap().success());
+        glib::timeout_future(Duration::from_millis(100)).await;
+        assert!(std::process::Command::new("xdotool").args(["click", "1"]).status().unwrap().success());
+        glib::timeout_future(Duration::from_millis(150)).await;
+    } else {
+        check.set_active(false);
+    }
+    skills_wait(&ui.skills).await;
+    let toggled = !ui.skills.items().into_iter().find(|s| s.key == alpha.key).unwrap().enabled;
+    ui.skills.refresh();
+    skills_wait(&ui.skills).await;
+    let persisted = !ui.skills.items().into_iter().find(|s| s.key == alpha.key).unwrap().enabled;
+    ui.skills.request(json!({"action":"group","key":alpha.key,"group":"Writing"}), None);
+    skills_wait(&ui.skills).await;
+    let grouped = ui.skills.items().into_iter().any(|s| s.key == alpha.key && s.group == "Writing");
+    let expander = descendants(ui.skills.list.upcast_ref()).into_iter()
+        .filter_map(|w| w.downcast::<gtk::Expander>().ok())
+        .find(|e| e.label().is_some_and(|text| text.starts_with("Writing"))).unwrap();
+    expander.set_expanded(false);
+    ui.skills.search.set_text("alpha");
+    let collapse_retained = descendants(ui.skills.list.upcast_ref()).into_iter()
+        .filter_map(|w| w.downcast::<gtk::Expander>().ok()).all(|e| !e.is_expanded());
+    ui.skills.search.set_text("beta");
+    let searched = descendants(ui.skills.list.upcast_ref()).iter()
+        .filter(|w| w.has_css_class("skills-name")).count() == 1;
+    let name = descendants(ui.skills.list.upcast_ref()).into_iter()
+        .find(|w| w.has_css_class("skills-name")).unwrap().downcast::<gtk::Button>().unwrap();
+    name.emit_clicked();
+    skills_wait(&ui.skills).await;
+    let reader = window("beta");
+    let read = label_texts(reader.upcast_ref()).iter().any(|s| s.contains("supporting references"));
+    reader.close();
+    ui.skills.add.emit_clicked();
+    glib::timeout_future(Duration::from_millis(200)).await;
+    let create = window("Add skill");
+    let entries: Vec<_> = descendants(create.upcast_ref()).into_iter()
+        .filter_map(|w| w.downcast::<gtk::Entry>().ok()).collect();
+    entries[0].set_text("created-in-ui");
+    entries[1].set_text("Created through the native form");
+    let button = descendants(create.upcast_ref()).into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .find(|b| b.label().as_deref() == Some("Create skill")).unwrap();
+    button.emit_clicked();
+    skills_wait(&ui.skills).await;
+    let created = ui.skills.items().into_iter().any(|s| s.name == "created-in-ui");
+    ui.skills.request(json!({"action":"remove","key":alpha.key}), None);
+    skills_wait(&ui.skills).await;
+    let removed = ui.skills.items().into_iter().any(|s| s.key == alpha.key && s.removed);
+    ui.skills.request(json!({"action":"restore","key":alpha.key}), None);
+    skills_wait(&ui.skills).await;
+    let restored = ui.skills.items().into_iter().any(|s| s.key == alpha.key && !s.removed);
+    ui.skills.search.set_text("");
+    for widget in descendants(ui.skills.list.upcast_ref()) {
+        if let Some(expander) = widget.downcast_ref::<gtk::Expander>() { expander.set_expanded(true); }
+    }
+    glib::timeout_future(Duration::from_millis(500)).await;
+    let root: &gtk::Widget = dialog.upcast_ref();
+    let controls: Vec<_> = descendants(ui.skills.root.upcast_ref()).iter()
+        .filter(|w| w.is_mapped() && (w.is::<gtk::Button>() || w.is::<gtk::CheckButton>()
+            || w.is::<gtk::Entry>() || w.is::<gtk::DropDown>()))
+        .map(|w| bounds(w, root)).collect();
+    let overflow = controls.iter().any(|b| b[0].as_f64().unwrap() < 0.0
+        || b[0].as_f64().unwrap() + b[2].as_f64().unwrap() > dialog.width() as f64 + 1.0);
+    json!({"sidebar":sidebar,"loaded":loaded,"toggled":toggled,"persisted":persisted,"physical_checkbox":physical_checkbox,
+        "running_guard":running_guard,"reloaded":reloaded,
+        "grouped":grouped,"collapse_retained":collapse_retained,"searched":searched,"read":read,
+        "created":created,"removed":removed,"restored":restored,"width":dialog.width(),"height":dialog.height(),
+        "root":bounds(ui.skills.root.upcast_ref(),root),"controls":controls,"overflow":overflow,
+        "foreground":crate::tokens::active("text"),"muted":crate::tokens::active("muted"),
+        "background":crate::tokens::active("canvas")})
 }
 
 fn push_plan(ui: &AppUi, id: &str, session: &str, confirm: bool) {
