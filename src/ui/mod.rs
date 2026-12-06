@@ -4165,7 +4165,17 @@ impl AppUi {
     }
 
     fn save_settings(self: &Rc<Self>, config: Config, reconnect: bool) {
-        let reconnect = reconnect || self.config.borrow().needs_reconnect(&config);
+        let mut reconnect = reconnect || self.config.borrow().needs_reconnect(&config);
+        let previous = self.config.borrow();
+        let compaction_changed = previous.compaction_custom != config.compaction_custom
+            || previous.compaction_trigger != config.compaction_trigger
+            || previous.compaction_model != config.compaction_model
+            || previous.compaction_thinking != config.compaction_thinking;
+        drop(previous);
+        if compaction_changed && self.state.borrow().running {
+            reconnect = false;
+            self.toast_text("Compaction saved · reconnect after the running turn to apply");
+        }
         let mut config = config;
         let previous = self.config.borrow();
         config.view = previous.view;

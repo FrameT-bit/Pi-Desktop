@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.8.3
+
+- Settings → Tools → Compaction: opt-in 50–95% context trigger slider,
+  searchable compaction model and independent thinking selector, with Off and
+  Minimum marked Recommended.
+- Manual and automatic compaction use Pi's native summary generator, preserving
+  recent messages, split turns, previous summaries, file metadata and focus.
+  Failed, unavailable or aborted summary calls keep history rather than silently
+  switching to the chat model.
+- Child-process-only settings adapter for local/SSH npm Pi installations.
+  No edits to Pi's SDK or settings.json; native auto-compaction enablement,
+  overflow recovery and chat reasoning remain unchanged. Running turns are not
+  interrupted when saving compaction preferences.
+
 ## 1.8.2
 
 - Dedicated Skills sidebar page with search, enable/disable checkboxes, collapsible

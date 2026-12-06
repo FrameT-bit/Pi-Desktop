@@ -15,6 +15,9 @@ pub const MAX_CHAT_WIDTH: i32 = 120;
 pub const DEFAULT_FONT_SCALE: i32 = 100;
 pub const MIN_FONT_SCALE: i32 = 90;
 pub const MAX_FONT_SCALE: i32 = 130;
+pub const DEFAULT_COMPACTION_TRIGGER: i32 = 80;
+pub const MIN_COMPACTION_TRIGGER: i32 = 50;
+pub const MAX_COMPACTION_TRIGGER: i32 = 95;
 
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -308,6 +311,10 @@ pub struct Config {
     pub models: String,
     pub provider: String,
     pub thinking: Thinking,
+    pub compaction_custom: bool,
+    pub compaction_trigger: i32,
+    pub compaction_model: String,
+    pub compaction_thinking: Thinking,
 
     pub tools: String,
     pub exclude_tools: String,
@@ -379,6 +386,10 @@ impl Default for Config {
             models: String::new(),
             provider: String::new(),
             thinking: Thinking::Unset,
+            compaction_custom: false,
+            compaction_trigger: DEFAULT_COMPACTION_TRIGGER,
+            compaction_model: String::new(),
+            compaction_thinking: Thinking::Off,
             tools: String::new(),
             exclude_tools: String::new(),
             no_tools: false,
@@ -760,6 +771,20 @@ impl Config {
                 "name" if !ui => self.name = value(),
                 "model" if !ui => self.model = value(),
                 "aux_model" if !ui => self.aux_model = value(),
+                "compaction_custom" if !ui => {
+                    if let Some(parsed) = parse_bool(&value()) { self.compaction_custom = parsed; }
+                }
+                "compaction_trigger" if !ui => {
+                    if let Some(parsed) = parse_int(&value(), MIN_COMPACTION_TRIGGER, MAX_COMPACTION_TRIGGER) {
+                        self.compaction_trigger = parsed;
+                    }
+                }
+                "compaction_model" if !ui => self.compaction_model = value(),
+                "compaction_thinking" if !ui => {
+                    if let Some(parsed) = Thinking::parse(&value()).filter(|level| *level != Thinking::Unset) {
+                        self.compaction_thinking = parsed;
+                    }
+                }
                 "models" if !ui => self.models = value(),
                 "provider" if !ui => self.provider = value(),
                 "thinking" if !ui => {
@@ -960,6 +985,10 @@ obtain with a tool."
             || self.models != other.models
             || self.provider != other.provider
             || self.thinking != other.thinking
+            || self.compaction_custom != other.compaction_custom
+            || self.compaction_trigger != other.compaction_trigger
+            || self.compaction_model != other.compaction_model
+            || self.compaction_thinking != other.compaction_thinking
             || self.tools != other.tools
             || self.exclude_tools != other.exclude_tools
             || self.no_tools != other.no_tools
@@ -991,11 +1020,14 @@ obtain with a tool."
             .map(|arg| shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        format!(
-            "cd {} && exec pi {}",
-            shell_quote(self.effective_workspace()),
-            args
-        )
+        let program = if self.compaction_custom {
+            format!("node --input-type=module -e {} -- --desktop-compaction pi {}",
+                shell_quote(crate::compaction::RUNTIME),
+                shell_quote(&crate::compaction::preferences(self)))
+        } else {
+            "pi".to_string()
+        };
+        format!("cd {} && exec {program} {args}", shell_quote(self.effective_workspace()))
     }
 
     pub fn transport_label(&self) -> String {
@@ -1023,6 +1055,10 @@ obtain with a tool."
             ("pi", "models", self.models.clone()),
             ("pi", "provider", self.provider.clone()),
             ("pi", "thinking", self.thinking.as_str().to_string()),
+            ("pi", "compaction_custom", bool_str(self.compaction_custom)),
+            ("pi", "compaction_trigger", self.compaction_trigger.to_string()),
+            ("pi", "compaction_model", self.compaction_model.clone()),
+            ("pi", "compaction_thinking", self.compaction_thinking.as_str().to_string()),
             ("pi", "tools", self.tools.clone()),
             ("pi", "exclude_tools", self.exclude_tools.clone()),
             ("pi", "no_tools", bool_str(self.no_tools)),
@@ -1127,6 +1163,50 @@ fn model_glob(pattern: &str, value: &str) -> bool {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn compaction_round_trip_is_independent_of_chat_reasoning() {
+        let mut config = Config::default();
+        config.merge("[pi]\ncompaction_custom=true\ncompaction_trigger=73\ncompaction_model=test/summary/variant\ncompaction_thinking=minimal\nthinking=high\n");
+        let mut loaded = Config::default();
+        loaded.merge(&render_preserving("", &config.known_entries()));
+        assert_eq!(loaded.compaction_trigger, 73);
+        assert_eq!(loaded.compaction_model, "test/summary/variant");
+        assert_eq!(loaded.compaction_thinking, Thinking::Minimal);
+        assert_eq!(loaded.thinking, Thinking::High);
+        assert!(loaded.compaction_custom);
+        assert!(Config::default().needs_reconnect(&loaded));
+        assert!(!loaded.args().iter().any(|arg| arg == "minimal"));
+        assert!(loaded.args().windows(2).any(|args| args == ["--thinking", "high"]));
+    }
+
+    #[test]
+    fn compaction_invalid_settings_keep_safe_defaults() {
+        let mut config = Config::default();
+        config.merge("[pi]\ncompaction_trigger=96\ncompaction_thinking=garbage\ncompaction_custom=garbage\n");
+        assert_eq!(config.compaction_trigger, DEFAULT_COMPACTION_TRIGGER);
+        assert_eq!(config.compaction_thinking, Thinking::Off);
+        assert!(!config.compaction_custom);
+        config.merge("[pi]\ncompaction_trigger=50\ncompaction_thinking=\n");
+        assert_eq!(config.compaction_trigger, 50);
+        assert_eq!(config.compaction_thinking, Thinking::Off);
+        config.merge("[pi]\ncompaction_trigger=95\n");
+        assert_eq!(config.compaction_trigger, 95);
+    }
+
+    #[test]
+    fn compaction_ssh_command_quotes_preferences_without_changing_chat_args() {
+        let mut config = Config::default();
+        config.compaction_custom = true;
+        config.compaction_model = "test/a'b".into();
+        config.thinking = Thinking::High;
+        let command = config.remote_command();
+        assert!(command.contains("--desktop-compaction pi"));
+        assert!(command.contains("'\\''"));
+        assert!(command.contains("--thinking high"));
+        config.compaction_custom = false;
+        assert!(!config.remote_command().contains("--desktop-compaction"));
+    }
 
     #[test]
     fn streaming_and_model_preferences_round_trip_without_reconnect() {

@@ -16,6 +16,7 @@ pub struct LocalTransport {
     pub bin: Option<PathBuf>,
     pub workspace: PathBuf,
     pub args: Vec<String>,
+    pub compaction: Option<String>,
 }
 
 impl LocalTransport {
@@ -55,6 +56,7 @@ fn local_transport(config: &Config) -> Transport {
             bin: Some(bin),
             workspace,
             args: config.args(),
+            compaction: config.compaction_custom.then(|| crate::compaction::preferences(config)),
         }),
         Err(expected) => Transport::Missing { expected },
     }

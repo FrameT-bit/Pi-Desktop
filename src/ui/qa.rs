@@ -152,7 +152,9 @@ pub(super) fn schedule(ui: &Rc<AppUi>) {
                 ui.open_settings_tab("PERSONALIZATION");
             }
             let mut feature = Value::Null;
-            if scenario.starts_with("skills-") {
+            if scenario.starts_with("compaction-") {
+                feature = compaction_checks(&ui, &scenario).await;
+            } else if scenario.starts_with("skills-") {
                 feature = skills_checks(&ui, &scenario).await;
             } else if scenario.starts_with("queue-") {
                 ui.chat.clear();
@@ -769,6 +771,98 @@ pub(super) fn schedule(ui: &Rc<AppUi>) {
             std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap()).expect("write QA report");
         });
     });
+}
+
+async fn compaction_checks(ui: &Rc<AppUi>, scenario: &str) -> Value {
+    ui.open_settings_tab("COMPACTION");
+    let settings = window("settings");
+    let widgets = descendants(settings.upcast_ref());
+    let nav = widgets.iter().find(|w| w.has_css_class("settings-nav")).unwrap();
+    let mut labels = Vec::new();
+    let mut child = nav.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        labels.extend(label_texts(&widget));
+    }
+    let tools = labels.iter().position(|label| label == "TOOLS").unwrap();
+    let compaction = labels.iter().position(|label| label == "COMPACTION").unwrap();
+    let advanced = labels.iter().position(|label| label == "ADVANCED").unwrap();
+    let under_tools = tools < compaction && compaction < advanced;
+    let page = widgets.iter().find(|w| w.has_css_class("compaction-page")).unwrap();
+    let switch = descendants(page).into_iter().find_map(|w| w.downcast::<gtk::Switch>().ok()).unwrap();
+    let scale = widgets.iter().find(|w| w.has_css_class("compaction-trigger"))
+        .and_then(|w| w.downcast_ref::<gtk::Scale>()).unwrap();
+    let model = widgets.iter().find(|w| w.has_css_class("compaction-model"))
+        .and_then(|w| w.downcast_ref::<gtk::DropDown>()).unwrap();
+    let thinking = widgets.iter().find(|w| w.has_css_class("compaction-thinking"))
+        .and_then(|w| w.downcast_ref::<gtk::DropDown>()).unwrap();
+    switch.set_active(true);
+    scale.set_value(73.0);
+    let choices = model.model().unwrap();
+    let selected = (0..choices.n_items()).find(|i| choices.item(*i)
+        .and_downcast::<gtk::StringObject>().is_some_and(|item| item.string().contains("test/fixture-cheap"))).unwrap();
+    model.set_selected(selected);
+    thinking.set_selected(1);
+    let recommended: Vec<String> = (0..thinking.model().unwrap().n_items())
+        .filter_map(|i| thinking.model().unwrap().item(i).and_downcast::<gtk::StringObject>())
+        .map(|item| item.string().to_string()).filter(|label| label.contains("Recommended")).collect();
+    let session = ui.state.borrow().session_id.clone();
+    let chat_thinking = ui.config.borrow().thinking;
+    // Saving while busy must not restart the RPC fixture or kill a real turn.
+    ui.state.borrow_mut().running = true;
+    button(settings.upcast_ref(), |b| b.label().as_deref() == Some("save")).emit_clicked();
+    let running_kept = ui.state.borrow().running && ui.state.borrow().session_id == session;
+    ui.state.borrow_mut().running = false;
+    let loaded = crate::config::Config::load();
+    let persisted = loaded.compaction_custom && loaded.compaction_trigger == 73
+        && loaded.compaction_model == "test/fixture-cheap"
+        && loaded.compaction_thinking == crate::config::Thinking::Minimal
+        && loaded.thinking == chat_thinking;
+    ui.open_settings_tab("COMPACTION");
+    let settings = window("settings");
+    let widgets = descendants(settings.upcast_ref());
+    let page = widgets.iter().find(|w| w.has_css_class("compaction-page")).unwrap().clone();
+    let reference_switch = widgets.iter().filter_map(|w| w.downcast_ref::<gtk::Switch>())
+        .find(|w| !w.is_ancestor(&page)).unwrap();
+    let reference_switch_height = reference_switch.measure(gtk::Orientation::Vertical, -1).1;
+    let restored = descendants(&page).into_iter().find_map(|w| w.downcast::<gtk::Scale>().ok())
+        .is_some_and(|scale| scale.value() == 73.0);
+    let dialog = if scenario.ends_with("390") {
+        page.parent().unwrap().downcast::<gtk::Box>().unwrap().remove(&page);
+        settings.set_visible(false);
+        let content = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&page).build();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.add_css_class("pi-settings");
+        content.set_vexpand(true);
+        root.append(&content);
+        let dialog = gtk::Window::builder().title("Compaction").default_width(390)
+            .default_height(800).decorated(false).child(&root).build();
+        dialog.add_css_class("pi-settings");
+        dialog.present();
+        dialog
+    } else {
+        settings.set_size_request(1280, 800);
+        settings.set_default_size(1280, 800);
+        settings
+    };
+    glib::timeout_future(Duration::from_millis(650)).await;
+    let controls: Vec<Value> = descendants(&page).iter().filter(|w|
+        w.is::<gtk::Scale>() || w.is::<gtk::DropDown>())
+        .map(|w| bounds(w, dialog.upcast_ref())).collect();
+    let switch = descendants(&page).into_iter().find(|w| w.is::<gtk::Switch>()).unwrap();
+    let switch_row = descendants(&page).into_iter().find(|w| w.has_css_class("settings-row")).unwrap();
+    let removed_copy = !label_texts(&page).iter().any(|text| text.contains("Off keeps Pi's own settings.")
+        || text.contains("Requires the npm installation of Pi and Node.js on the selected host."));
+    let overflow = descendants(&page).iter().filter(|w| w.is_mapped()).any(|w|
+        w.compute_bounds(&dialog).is_some_and(|r| r.x() < 0.0 || r.x() + r.width() > dialog.width() as f32 + 1.0));
+    json!({"under_tools":under_tools,"persisted":persisted,"running_kept":running_kept,"restored":restored,
+        "recommended":recommended,"width":dialog.width(),"height":dialog.height(),
+        "page":bounds(&page, dialog.upcast_ref()),"controls":controls,"overflow":overflow,
+        "switch":bounds(&switch, dialog.upcast_ref()),"switch_row":bounds(&switch_row, dialog.upcast_ref()),
+        "reference_switch_height":reference_switch_height,"removed_copy":removed_copy,
+        "foreground":crate::tokens::active("text"),"muted":crate::tokens::active("muted"),
+        "background":crate::tokens::active("pageBg")})
 }
 
 async fn skills_wait(ui: &super::skills::SkillsUi) {

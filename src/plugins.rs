@@ -411,6 +411,7 @@ mod config_tests {
             bin: None,
             workspace: std::path::PathBuf::from("."),
             args: Vec::new(),
+            compaction: None,
         });
         let path = std::env::temp_dir().join("pi-desktop-plugin-config-test.json");
         let path_text = path.to_string_lossy().to_string();

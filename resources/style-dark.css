@@ -5037,3 +5037,9 @@ textview.composer-input text:focus-visible,
 .settings-secret-state.missing {
   color: @muted;
 }
+/* Native scale uses the same palette as the surrounding settings, not GTK's
+   unrelated system accent. Geometry remains inherited from the native control. */
+.compaction-trigger { color: @text; }
+.compaction-trigger trough { background-color: @border_muted; }
+.compaction-trigger highlight { background-color: @accent; }
+.compaction-trigger slider { background-color: @text; }

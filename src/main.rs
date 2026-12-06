@@ -1,6 +1,7 @@
 mod artifacts;
 mod catalog;
 mod clarify;
+mod compaction;
 mod config;
 mod diff;
 mod extension_ui;

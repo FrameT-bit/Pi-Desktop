@@ -1,5 +1,6 @@
 
 mod compact;
+mod compaction;
 mod connections;
 mod credits;
 mod mcp;
@@ -36,6 +37,7 @@ const TABS: &[(&str, &str)] = &[
     ("PROVIDERS", "PROVIDERS"),
     ("MCP", "MCP"),
     ("MEMORY", "MEMORY"),
+    ("COMPACTION", "COMPACTION"),
     ("CONNECTIONS", "SEARCH"),
     ("SOUL", "PERSONALITY"),
     ("CREDITS", "CREDITS"),
@@ -44,7 +46,7 @@ const TABS: &[(&str, &str)] = &[
 
 const NAV: &[(&str, &[&str])] = &[
     ("GENERAL", &["CONNECTION", "MODEL", "PERSONALIZATION"]),
-    ("TOOLS", &["PROVIDERS", "MCP", "MEMORY", "SOUL"]),
+    ("TOOLS", &["PROVIDERS", "MCP", "MEMORY", "COMPACTION", "SOUL"]),
     ("ADVANCED", &["CONNECTIONS"]),
     ("ABOUT", &["UPDATES", "CREDITS"]),
 ];
@@ -65,6 +67,7 @@ pub enum Control {
     View(gtk::ScrolledWindow),
     Switch(gtk::Switch),
     Choice(gtk::DropDown),
+    Scale(gtk::Scale),
 }
 
 impl Form {
@@ -101,6 +104,9 @@ impl Form {
     }
 
     pub fn int(&self, key: &str) -> Option<i32> {
+        if let Some(Control::Scale(scale)) = self.controls.get(key) {
+            return Some(scale.value().round() as i32);
+        }
         self.text(key).trim().parse::<i32>().ok()
     }
 }
@@ -174,6 +180,7 @@ pub fn show(
             "PROVIDERS" => providers::page(&config, &mut form),
             "MCP" => mcp::page(&window, &config.bin),
             "MEMORY" => memory::page(&config, &aux_models),
+            "COMPACTION" => compaction::page(&config, &mut form, &aux_models),
             "CONNECTIONS" => connections_page.clone(),
             "SOUL" => soul::page(&config, &mut form, &aux_models),
             "CREDITS" => credits::page(),
@@ -445,6 +452,7 @@ fn tab_name(value: &str) -> Option<&'static str> {
         "mcp" => Some("MCP"),
         "connections" | "connection_search" => Some("CONNECTIONS"),
         "memory" => Some("MEMORY"),
+        "compaction" => Some("COMPACTION"),
         "soul" => Some("SOUL"),
         "credits" | "about" => Some("CREDITS"),
         "updates" | "update" => Some("UPDATES"),
@@ -488,6 +496,7 @@ fn tab_title(name: &str) -> &'static str {
         "MCP" => "MCP servers",
         "CONNECTIONS" => "Search connections",
         "MEMORY" => "Memory between sessions",
+        "COMPACTION" => "Compaction",
         "SOUL" => "Personality",
         "CREDITS" => "Credits",
         "UPDATES" => "Updates",
@@ -504,6 +513,7 @@ fn tab_desc(name: &str) -> &'static str {
         "MCP" => "Global MCP servers; the list comes from Pi itself.",
         "CONNECTIONS" => "Search providers used by the web access extension.",
         "MEMORY" => "Facts and preferences that pi-memory injects into the prompt.",
+        "COMPACTION" => "Choose when context is summarized and which model does the work.",
         "SOUL" => "Persona and system prompt passed to Pi.",
         "CREDITS" => "Version, links and licenses.",
         "UPDATES" => "Check releases from FrameT-bit/Pi-Desktop on GitHub.",
@@ -651,6 +661,22 @@ fn collect(form: &Form, before: &Config) -> Result<Config, String> {
     }
 
     let mut config = before.clone();
+    config.compaction_custom = form.boolean("compaction_custom");
+    config.compaction_trigger = form.int("compaction_trigger")
+        .filter(|value| (config::MIN_COMPACTION_TRIGGER..=config::MAX_COMPACTION_TRIGGER).contains(value))
+        .ok_or("compaction trigger: choose 50 to 95%")?;
+    config.compaction_model = form.text("compaction_model").trim().to_string();
+    config.compaction_thinking = Thinking::from_index(form.index("compaction_thinking") + 1);
+    if config.compaction_custom {
+        if !config.compaction_model.is_empty()
+            && !config.compaction_model.split_once('/').is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty())
+        {
+            return Err("compaction model: use provider/id".into());
+        }
+        if form.choice("target") == "remote" && !form.text("remote_cmd").trim().is_empty() {
+            return Err("custom compaction: clear the explicit remote command so Pi Desktop can start the runtime".into());
+        }
+    }
     config.target = if form.choice("target") == "remote" {
         Target::Remote
     } else {

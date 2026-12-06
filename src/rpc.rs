@@ -94,7 +94,14 @@ fn build_command(transport: &Transport) -> Result<Command, String> {
             let Some(bin) = local.bin.as_deref() else {
                 return Err("not found below".to_string());
             };
-            let mut command = Command::new(bin);
+            let mut command = if let Some(preferences) = &local.compaction {
+                let mut command = Command::new("node");
+                command.args(["--input-type=module", "-e", crate::compaction::RUNTIME,
+                    "--", "--desktop-compaction"]).arg(bin).arg(preferences);
+                command
+            } else {
+                Command::new(bin)
+            };
             command.current_dir(&local.workspace);
             command.args(local.args());
             command.env("PATH", path_with_pi(bin));

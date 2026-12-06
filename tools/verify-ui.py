@@ -124,6 +124,8 @@ view=code
 session_tabs=false
 font_scale={FONT_SCALE}
 """)
+        if scenario.startswith("compaction-") and theme == "oat-milk":
+            config.write_text(config.read_text().replace("\ntheme=dark\n", "\ntheme=light\n"))
         live = scenario in ("live-stream", "live-wait")
         if live:
             binary_pi = shutil.which("pi")
@@ -177,6 +179,9 @@ font_scale={FONT_SCALE}
         if scenario.startswith("skills-"):
             env.update(PI_DESKTOP_SNAPSHOT_DELAY="80", PI_DESKTOP_SNAPSHOT_ON_REPORT="1",
                        PI_DESKTOP_SNAPSHOT_TARGET="dialog")
+        if scenario.startswith("compaction-"):
+            env.update(PI_DESKTOP_SNAPSHOT_DELAY="60", PI_DESKTOP_SNAPSHOT_ON_REPORT="1",
+                       PI_DESKTOP_SNAPSHOT_TARGET="dialog")
         if scenario in ("shortcuts", "thought-layout-390") or scenario.startswith("provider-list-"):
             env["PI_DESKTOP_SNAPSHOT_TARGET"] = "dialog"
         if scenario == "git-repository":
@@ -217,7 +222,22 @@ font_scale={FONT_SCALE}
         assert "CRITICAL" not in result.stderr, result.stderr
         report = json.loads((OUTPUT / f"{name}.json").read_text())
         feature = report["feature"]
-        if scenario.startswith("skills-"):
+        if scenario.startswith("compaction-"):
+            for key in ("under_tools", "persisted", "running_kept", "restored"):
+                assert feature[key], (key, feature)
+            assert feature["recommended"] == ["Off · Recommended", "Minimum · Recommended"], feature
+            assert feature["width"] == (390 if scenario.endswith("390") else 1280), feature
+            assert not feature["overflow"], feature
+            assert feature["removed_copy"], feature
+            assert feature["switch"][3] == feature["reference_switch_height"], feature
+            assert feature["switch_row"][3] >= 44, feature
+            assert sum(feature["page"][1::2]) <= feature["height"], feature
+            for control in feature["controls"]:
+                assert control[2] >= 44 and control[3] >= 44, control
+                assert control[0] >= 0 and control[0] + control[2] <= feature["width"], control
+            assert contrast(feature["foreground"], feature["background"]) >= 4.5, feature
+            assert contrast(feature["muted"], feature["background"]) >= 4.5, feature
+        elif scenario.startswith("skills-"):
             for key in ("sidebar", "loaded", "toggled", "persisted", "grouped", "collapse_retained",
                         "searched", "read", "created", "removed", "restored", "running_guard", "reloaded"):
                 assert feature[key], (key, feature)
@@ -529,6 +549,10 @@ if __name__ == "__main__":
         ("optional-tabs-1280", "tabs", "midnight-fudge"),
         ("reasoning-390", "reasoning", "midnight-fudge"),
         ("personalization", "settings", "oat-milk"),
+        ("compaction-dark-390", "compaction-390", "midnight-fudge"),
+        ("compaction-dark-1280", "compaction-1280", "midnight-fudge"),
+        ("compaction-light-390", "compaction-390", "oat-milk"),
+        ("compaction-light-1280", "compaction-1280", "oat-milk"),
         ("model-search", "models", "midnight-fudge"),
         ("gallery-1280", "gallery", "midnight-fudge"),
         ("viewer-390", "viewer", "midnight-fudge"),

@@ -2,7 +2,7 @@
 
 # Pi Desktop
 
-### Stage Fright (1.8.2)
+### Stage Fright (1.8.3)
 
 The new **Skills** sidebar page manages Pi's discovered skills: checkboxes,
 custom groups, search, reading/editing, import and recoverable removal.
@@ -100,9 +100,17 @@ PDFs are read with `pdftotext` when it is installed. Consecutive images can
 instead share a carousel in the chat, outside the tool cards, where a click
 enlarges them. Settings → Model turns the carousel off.
 
-**Context you control.** `/compact [focus]` summarizes the old context and
-reports the estimated tokens saved, while Pi's own automatic compaction stays
-enabled. Compact Memory, Personality and System Prompt work the same way in
+**Context you control.** Settings → Tools → Compaction has an opt-in custom
+trigger (50–95% of the current model's context), a searchable summary model and
+independent thinking. **Off** and **Minimum** are marked Recommended.
+See [compaction settings and runtime scope](docs/compaction.md).
+These settings cover automatic summaries and `/compact [focus]`, which reports
+estimated tokens saved. Overflow recovery and Pi's auto-compaction enable/disable
+setting are preserved. Custom compaction requires the npm installation of Pi and
+Node.js on the selected local or SSH host; leave it off for standalone Pi binaries.
+An idle session reconnects on save; a running turn is kept and needs an explicit
+reconnect afterwards. Background sessions keep their current settings until reconnected.
+Compact Memory, Personality and System Prompt work the same way in
 Settings. Choose a model the local Pi has, read the shorter draft, then save.
 
 **Clarify questions.** A turn can end with a multiple-choice question that
