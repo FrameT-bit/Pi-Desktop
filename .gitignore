@@ -37,3 +37,7 @@ Thumbs.db
 .tools/
 build/
 dist/
+
+# Local-only automation and regression fixtures
+/.github/workflows/
+/tests/
