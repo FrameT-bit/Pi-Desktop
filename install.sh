@@ -50,7 +50,7 @@ readonly CONTAINER_IMAGE=${PI_DESKTOP_CONTAINER_IMAGE:-docker.io/library/fedora:
 readonly CONTAINER_PACKAGES="gtk4-devel libadwaita-devel gcc pkgconf-pkg-config patchelf file desktop-file-utils curl tar findutils rust cargo"
 # Where the releases keep the package and its manifest (see
 # packaging/build-appimage.sh): $RELEASES_URL/download/vX.Y.Z/
-readonly RELEASES_URL=${PI_DESKTOP_RELEASES_URL:-https://github.com/$REPO/releases/download}
+readonly RELEASES_URL=${PI_DESKTOP_RELEASES_URL:-https://github.com/$REPO/releases}
 
 BIN_DIR=$HOME/.local/bin
 DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
